@@ -11,9 +11,11 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QGroupBox
 
-from gui.dashboard import SourceDashboard, StatsLabel
+from gui.dashboard import ServiceParams, SourceDashboard, StatsLabel
 from core.transfer_engine import TransferStats, TransferEngine, SeriesJob
-from core.config import AppConfig, PacsNode
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, AppConfig,
+    PacsNode)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2092,3 +2094,93 @@ class TestDashboardPendingFor:
             assert (self.dashboard._pending_for(job)
                     == self.dashboard._active.pending_for(
                         job, TERMINAL_STATUSES))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Parallel downloads — the per-source spinbox in the Download Service box
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestParallelDownloadsControl:
+
+    @pytest.fixture(autouse=True)
+    def _create(self, populated_config, qapp):
+        self.config = populated_config
+        self.dashboard = SourceDashboard(
+            config=populated_config, remote_key="ct")
+
+    def test_the_spinbox_shows_the_node_value(self):
+        self.config.remote_nodes["ct"].parallel_transfers = 5
+        self.dashboard.sync_from_config()
+        assert self.dashboard.parallel_spin.value() == 5
+
+    def test_the_spinbox_is_bounded_by_the_supported_range(self):
+        spin = self.dashboard.parallel_spin
+        assert spin.minimum() == 1
+        assert spin.maximum() == MAX_PARALLEL_TRANSFERS
+
+    def test_an_out_of_range_config_value_is_clamped_for_display(self):
+        """A hand-edited config must not leave the spinbox showing a
+        value it cannot represent."""
+        self.config.remote_nodes["ct"].parallel_transfers = 999
+        self.dashboard.sync_from_config()
+        assert self.dashboard.parallel_spin.value() == MAX_PARALLEL_TRANSFERS
+
+    def test_the_value_reaches_the_start_request(self):
+        self.dashboard.parallel_spin.setValue(4)
+        emitted = []
+        self.dashboard.start_requested.connect(
+            lambda rk, params: emitted.append(params))
+
+        self.dashboard._on_start_clicked()
+
+        assert emitted and emitted[0]["parallel_transfers"] == 4
+
+    def test_starting_persists_the_value_on_the_node(self):
+        """Same treatment as hours / max images / interval: Start is a
+        user-intent action and writes through to the config."""
+        self.dashboard.parallel_spin.setValue(6)
+        self.dashboard._on_start_clicked()
+        assert self.config.remote_nodes["ct"].parallel_transfers == 6
+
+    def test_changing_it_while_running_asks_for_a_restart(self):
+        """The worker count is fixed when the engine starts, so a change
+        mid-run only takes effect on restart — the banner has to say so."""
+        self.dashboard.set_service_running(True)
+        self.dashboard.parallel_spin.setValue(2)
+        assert self.dashboard._settings_dirty is True
+        # isVisibleTo, not isVisible: the dashboard is never shown in
+        # tests, so isVisible() is False for every child regardless.
+        assert self.dashboard.restart_banner.isVisibleTo(self.dashboard)
+
+    def test_it_is_per_source(self):
+        """Two sources must not share one worker count."""
+        other_key = next(k for k in self.config.remote_nodes if k != "ct")
+        other = SourceDashboard(config=self.config, remote_key=other_key)
+        self.config.remote_nodes["ct"].parallel_transfers = 7
+        self.config.remote_nodes[other_key].parallel_transfers = 2
+        self.dashboard.sync_from_config()
+        other.sync_from_config()
+        assert self.dashboard.parallel_spin.value() == 7
+        assert other.parallel_spin.value() == 2
+
+
+class TestServiceParamsParallelValidation:
+
+    def _params(self, **kw):
+        base = dict(hours=3, max_images=0, sync_interval=60,
+                    selection_mode=False)
+        base.update(kw)
+        return ServiceParams(**base)
+
+    def test_it_defaults_to_three(self):
+        assert self._params().parallel_transfers == DEFAULT_PARALLEL_TRANSFERS
+
+    def test_one_is_accepted(self):
+        assert self._params(parallel_transfers=1).parallel_transfers == 1
+
+    @pytest.mark.parametrize("bad", [0, -1, MAX_PARALLEL_TRANSFERS + 1])
+    def test_a_value_outside_the_range_is_rejected(self, bad):
+        """An uninitialised spinbox snapshot must never reach the
+        engine — the same guard the other three fields already have."""
+        with pytest.raises(ValueError, match="parallel_transfers"):
+            self._params(parallel_transfers=bad)

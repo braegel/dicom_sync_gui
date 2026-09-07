@@ -9,6 +9,7 @@ import logging
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import (
@@ -21,6 +22,8 @@ from pydicom import Dataset
 from core import institution_filter
 from core import prior_studies as prior_studies_rules
 from core import queue_planner
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, clamp_parallel_transfers)
 from core.dicom_ops import DicomOperations, PacsConnectionError
 from core.stats_utils import median
 from core.transfer_log import TransferLog, default_db_path
@@ -432,13 +435,34 @@ class TransferEngine:
         # point-in-time views that may already be stale.
         self._queue_lock = threading.Lock()
         self._notified_institutions: Set[str] = set()
+        # Guards the check-then-add on _notified_institutions.  The
+        # filter re-check runs on the transfer workers, so without it
+        # two series from the same unknown institution can both find
+        # the name absent and raise two popups for one institution.
+        self._institution_notice_lock = threading.Lock()
+        # Series transferred concurrently; set by start() from the node
+        # (or an explicit argument).  1 keeps the strictly sequential
+        # path below, which is the behaviour every earlier release had.
+        self._parallel_transfers = DEFAULT_PARALLEL_TRANSFERS
+        # Serializes the post-transfer bookkeeping so concurrent workers
+        # cannot interleave inside it: the per-study counters are plain
+        # dicts (read-modify-write), and _check_study_complete must
+        # decide "all series terminal, emit once" against a settled
+        # view.  Re-entrant because that path calls back into methods
+        # that take it again.
+        #
+        # Lock ordering: _record_lock is taken BEFORE _queue_lock (via
+        # _check_study_complete), never the other way round.
+        self._record_lock = threading.RLock()
         self._selection_mode = False
         self._selection_event = threading.Event()
         self._selected_uids: Set[str] = set()
         # True between a connection_lost emit and the next successful
         # association, so the GUI gets exactly one popup per outage
-        # instead of one per failed series/cycle.
+        # instead of one per failed series/cycle.  Guarded because
+        # parallel workers can hit the same outage simultaneously.
         self._connection_lost_notified = False
+        self._connection_latch_lock = threading.Lock()
 
     def _init_study_history(self) -> None:
         """Per-study bookkeeping that must SURVIVE cycles.
@@ -528,13 +552,26 @@ class TransferEngine:
     # -- public API ----------------------------------------------------------
 
     def start(self, hours: int, max_images: int, sync_interval: int,
-              selection_mode: bool = False) -> None:
-        """Start the continuous service loop."""
+              selection_mode: bool = False,
+              parallel_transfers: Optional[int] = None) -> None:
+        """Start the continuous service loop.
+
+        *parallel_transfers* overrides the source node's setting; when
+        omitted the node's own value is used, so a caller that does not
+        care (tests, older call sites) still gets the configured
+        behaviour rather than a hardcoded one.
+        """
         if self._running:
             return
         self._cancel.clear()
         self._selection_event.clear()
         self._selection_mode = selection_mode
+        if parallel_transfers is None:
+            node = self._active_node_or_none
+            parallel_transfers = getattr(
+                node, "parallel_transfers", DEFAULT_PARALLEL_TRANSFERS)
+        self._parallel_transfers = clamp_parallel_transfers(
+            parallel_transfers)
         self._running = True
         self._thread = threading.Thread(
             target=self._service_loop,
@@ -559,7 +596,9 @@ class TransferEngine:
 
     def _log(self, msg: str) -> None:
         logger.info(msg)
-        # The emit runs on the service-loop thread; if the
+        # Called from the service-loop thread and, during parallel
+        # transfers, from the workers; both logging and a queued Qt
+        # emit are safe from either.  If the
         # TransferSignals QObject has already been torn down (test
         # teardown, app shutdown racing a final cycle), PySide raises
         # "Signal source has been deleted".  The file log above has
@@ -574,7 +613,8 @@ class TransferEngine:
         self.stats.start_session()
         self._log(f"[{self.remote_key}] Service started — downloading last "
                   f"{hours}h, max {max_images or 'unlimited'} img/series, "
-                  f"interval {sync_interval}s")
+                  f"interval {sync_interval}s, "
+                  f"{self._parallel_transfers} parallel")
         cycle = 0
         try:
             while not self._cancel.is_set():
@@ -789,11 +829,17 @@ class TransferEngine:
         cannot be established mid-operation.  The latched flag is
         cleared by :py:meth:`_handle_connection_restored` on the next
         successful association, so each distinct outage produces exactly
-        one popup."""
+        one popup.
+
+        Parallel transfers can lose the PACS in several workers at the
+        same instant, so the latch is tested and set under
+        ``_connection_latch_lock`` — otherwise one outage raises one
+        popup per in-flight series."""
         self._log(f"[{self.remote_key}] PACS connection lost: {detail}")
-        if self._connection_lost_notified:
-            return
-        self._connection_lost_notified = True
+        with self._connection_latch_lock:
+            if self._connection_lost_notified:
+                return
+            self._connection_lost_notified = True
         try:
             self.signals.connection_lost.emit(self.remote_key, detail)
         except RuntimeError:
@@ -804,9 +850,10 @@ class TransferEngine:
         """Clear the connection-lost latch after a successful
         association and tell the GUI, so a later outage notifies
         again."""
-        if not self._connection_lost_notified:
-            return
-        self._connection_lost_notified = False
+        with self._connection_latch_lock:
+            if not self._connection_lost_notified:
+                return
+            self._connection_lost_notified = False
         self._log(f"[{self.remote_key}] PACS connection restored.")
         try:
             self.signals.connection_restored.emit(self.remote_key)
@@ -835,39 +882,107 @@ class TransferEngine:
                         dicom_ops: DicomOperations) -> int:
         """Transfer every job in the queue; return total images moved.
 
-        If the PACS becomes unreachable mid-queue, abort the rest of
-        the cycle instead of letting every remaining series burn the
-        full connect timeout — the service loop will retry next cycle
-        and recover automatically once the PACS is back."""
+        Runs ``self._parallel_transfers`` series at a time.  Concurrency
+        is what makes this source use the link it has: one C-MOVE alone
+        leaves most of the available bandwidth idle (see
+        ``DEFAULT_PARALLEL_TRANSFERS``).  A value of 1 -- or a queue with
+        a single job -- takes the sequential path, which is exactly the
+        loop this method has always been.
+
+        Queue ORDER still matters with workers > 1: jobs are submitted
+        in priority order, so the fast-lane series start first.  They
+        merely no longer finish strictly one after another.
+        """
+        workers = min(self._parallel_transfers, len(jobs))
+        if workers > 1:
+            return self._transfer_queue_parallel(jobs, dicom_ops, workers)
+        return self._transfer_queue_serial(jobs, dicom_ops)
+
+    def _transfer_queue_serial(self, jobs: List[SeriesJob],
+                               dicom_ops: DicomOperations) -> int:
+        """Transfer the queue one series at a time."""
         total_images = 0
+        abort = threading.Event()
         for job in jobs:
-            if self._cancel.is_set():
+            if self._cancel.is_set() or abort.is_set():
                 break
-            # Series that exhausted their retry budget are kept in the
-            # queue for visibility but never transferred again.
-            if job.status == "unavailable":
-                continue
-            # The filter may have changed after this queue was built
-            # (e.g. the user narrowed the active groups mid-cycle) —
-            # re-check right before transfer so a stale job doesn't
-            # still go out under the old settings.
-            if not self._job_still_passes_filter(job):
-                job.status = "skipped"
-                self.signals.queue_updated.emit(
-                    [j.to_dict() for j in jobs])
-                continue
-            try:
-                total_images += self._transfer_series(job, dicom_ops)
-            except PacsConnectionError as e:
-                job.status = "error"
-                self.signals.series_error.emit(
-                    job.series_uid, "PACS not reachable")
-                self.signals.queue_updated.emit(
-                    [j.to_dict() for j in jobs])
-                self._handle_connection_lost(str(e))
-                break
-            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+            total_images += self._transfer_one_queued(
+                job, jobs, dicom_ops, abort)
         return total_images
+
+    def _transfer_queue_parallel(self, jobs: List[SeriesJob],
+                                 dicom_ops: DicomOperations,
+                                 workers: int) -> int:
+        """Transfer the queue with *workers* series in flight.
+
+        Every job is submitted up front; the ones still queued when
+        *abort* is raised return immediately without transferring, which
+        is how the "PACS went away, stop the cycle" behaviour of the
+        sequential path survives here.  Results are summed in submission
+        order, so no lock is needed for the total.
+        """
+        total_images = 0
+        abort = threading.Event()
+        with ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix=f"xfer-{self.remote_key}") as pool:
+            futures = [
+                pool.submit(self._transfer_one_queued,
+                            job, jobs, dicom_ops, abort)
+                for job in jobs
+            ]
+            for future in futures:
+                try:
+                    total_images += future.result()
+                except BaseException:
+                    # Let the remaining workers give up promptly rather
+                    # than run the whole queue out behind a failure the
+                    # caller is already unwinding for.
+                    abort.set()
+                    raise
+        return total_images
+
+    def _transfer_one_queued(self, job: SeriesJob, jobs: List[SeriesJob],
+                             dicom_ops: DicomOperations,
+                             abort: threading.Event) -> int:
+        """Transfer one queued job; return the images it moved.
+
+        Returns 0 without transferring when the job is skipped, and sets
+        *abort* when the PACS became unreachable: the rest of the cycle
+        is then abandoned instead of letting every remaining series burn
+        the full connect timeout.  The service loop retries next cycle
+        and recovers on its own once the PACS is back.
+
+        Runs on a worker thread when transfers are parallel, so it must
+        stay free of engine-wide mutable state -- the bookkeeping it
+        triggers takes ``_record_lock`` further down.
+        """
+        if self._cancel.is_set() or abort.is_set():
+            return 0
+        # Series that exhausted their retry budget are kept in the
+        # queue for visibility but never transferred again.
+        if job.status == "unavailable":
+            return 0
+        # The filter may have changed after this queue was built
+        # (e.g. the user narrowed the active groups mid-cycle) —
+        # re-check right before transfer so a stale job doesn't
+        # still go out under the old settings.
+        if not self._job_still_passes_filter(job):
+            job.status = "skipped"
+            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+            return 0
+        try:
+            moved = self._transfer_series(job, dicom_ops)
+        except PacsConnectionError as e:
+            job.status = "error"
+            self.signals.series_error.emit(
+                job.series_uid, "PACS not reachable")
+            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+            abort.set()
+            self._handle_connection_lost(str(e))
+            return 0
+        self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+        return moved
 
     def _ensure_dicom_ops(self,
                           dicom_ops: Optional[DicomOperations]
@@ -1342,28 +1457,33 @@ class TransferEngine:
         otherwise make a full series look partial), but the raw value is
         what feeds ``_study_images_transferred`` — the completion
         timestamp may only move when images demonstrably arrived, and a
-        C-MOVE that answers "success" without moving a single image must
+        C-MOVE that answers "success" without moving a single item must
         not be inflated into a full transfer there.
+
+        Held under ``_record_lock``: with parallel transfers two series
+        of the same study can land here at once, and both the per-study
+        counters and the completion check are read-modify-write.
         """
-        reported = max(images, 0)
-        images = max(images, to_transfer)
-        self.stats.record_series(job.series_uid, images, t_elapsed)
-        ipm = (images / t_elapsed) * 60 if t_elapsed > 0 else 0.0
-        job.images_per_minute = ipm
-        job.transferred_images = images
-        job.duration_seconds = t_elapsed
-        job.status = "done"
-        self._add_study_active_time(job.study_uid, t_elapsed)
-        self._persist_series_record(job, images, t_elapsed)
-        if reported:
-            self._study_images_transferred[job.study_uid] = (
-                self._study_images_transferred.get(job.study_uid, 0)
-                + reported)
-        self.signals.series_completed.emit(job.series_uid, images)
-        self.signals.stats_updated.emit(self.stats)
-        self._check_study_complete(job.study_uid)
-        self._check_patient_complete(job.patient_id)
-        return images
+        with self._record_lock:
+            reported = max(images, 0)
+            images = max(images, to_transfer)
+            self.stats.record_series(job.series_uid, images, t_elapsed)
+            ipm = (images / t_elapsed) * 60 if t_elapsed > 0 else 0.0
+            job.images_per_minute = ipm
+            job.transferred_images = images
+            job.duration_seconds = t_elapsed
+            job.status = "done"
+            self._add_study_active_time(job.study_uid, t_elapsed)
+            self._persist_series_record(job, images, t_elapsed)
+            if reported:
+                self._study_images_transferred[job.study_uid] = (
+                    self._study_images_transferred.get(job.study_uid, 0)
+                    + reported)
+            self.signals.series_completed.emit(job.series_uid, images)
+            self.signals.stats_updated.emit(self.stats)
+            self._check_study_complete(job.study_uid)
+            self._check_patient_complete(job.patient_id)
+            return images
 
     def _persist_series_record(self, job: SeriesJob, images: int,
                                t_elapsed: float) -> None:
@@ -1417,19 +1537,23 @@ class TransferEngine:
 
         *t_elapsed* (time spent on the failed attempt) still counts
         toward the study's wall clock — the engine was busy with this
-        study for that long."""
-        job.status = "error"
-        self._add_study_active_time(job.study_uid, t_elapsed)
-        try:
-            self._transfer_log.record_series_failure(
-                source_pacs=self.remote_key,
-                series_uid=job.series_uid)
-        except sqlite3.Error as e:
-            logger.warning(
-                f"TransferLog.record_series_failure failed: {e}")
-        self.signals.series_error.emit(
-            job.series_uid, "Transfer failed")
-        return 0
+        study for that long.
+
+        Takes ``_record_lock`` for the same reason as _record_success:
+        the study wall clock it accumulates into is shared."""
+        with self._record_lock:
+            job.status = "error"
+            self._add_study_active_time(job.study_uid, t_elapsed)
+            try:
+                self._transfer_log.record_series_failure(
+                    source_pacs=self.remote_key,
+                    series_uid=job.series_uid)
+            except sqlite3.Error as e:
+                logger.warning(
+                    f"TransferLog.record_series_failure failed: {e}")
+            self.signals.series_error.emit(
+                job.series_uid, "Transfer failed")
+            return 0
 
     def _check_study_complete(self, study_uid: str) -> None:
         """Emit study_completed once all series of a study are terminal.
@@ -1709,10 +1833,14 @@ class TransferEngine:
             filtering_enabled=self.config.filter_groups_enabled,
             active_groups=self.config.active_filter_groups,
             assignments=self.config.institution_assignments)
-        if (verdict.is_unknown
-                and institution_name not in self._notified_institutions):
-            self._notified_institutions.add(institution_name)
-            self.signals.unknown_institution.emit(institution_name)
+        if verdict.is_unknown:
+            with self._institution_notice_lock:
+                first_sighting = (
+                    institution_name not in self._notified_institutions)
+                if first_sighting:
+                    self._notified_institutions.add(institution_name)
+            if first_sighting:
+                self.signals.unknown_institution.emit(institution_name)
         return verdict.allowed
 
     def _job_still_passes_filter(self, job: "SeriesJob") -> bool:

@@ -12,7 +12,8 @@ import pytest
 from core.config import (
     AppConfig, PacsNode, TRANSFER_SYNTAXES_NAMES, RETRIEVE_METHODS,
     DEFAULT_CONFIG_FILE, LOCAL_QUERY_LOOPBACK, get_local_ip, local_ip_for,
-    default_priority_terms,
+    default_priority_terms, clamp_parallel_transfers,
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS,
 )
 
 
@@ -880,3 +881,48 @@ class TestAppConfigAsyncSave:
         cfg.save()
         with open(cfg.config_path, encoding="utf-8") as f:
             assert json.load(f)["language"] == "fr"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Parallel transfers — per-source worker count
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestParallelTransfersSetting:
+
+    def test_a_new_node_defaults_to_three(self):
+        assert PacsNode().parallel_transfers == DEFAULT_PARALLEL_TRANSFERS
+        assert DEFAULT_PARALLEL_TRANSFERS == 3
+
+    def test_a_config_written_before_the_setting_gets_the_default(self):
+        """Upgrading opts existing sources into parallel transfers —
+        that is the point of the change, so the missing key must not
+        silently mean 1."""
+        node = PacsNode.from_dict({"name": "old", "ae_title": "OLD"})
+        assert node.parallel_transfers == DEFAULT_PARALLEL_TRANSFERS
+
+    def test_the_value_survives_a_save_load_round_trip(self):
+        node = PacsNode(name="ct", parallel_transfers=6)
+        assert PacsNode.from_dict(node.to_dict()).parallel_transfers == 6
+
+    def test_one_worker_is_preserved_not_treated_as_unset(self):
+        """1 is a real choice (strictly sequential), not a sentinel."""
+        assert PacsNode.from_dict(
+            {"parallel_transfers": 1}).parallel_transfers == 1
+
+    @pytest.mark.parametrize("raw,expected", [
+        (0, 1),
+        (-4, 1),
+        (999, MAX_PARALLEL_TRANSFERS),
+        (MAX_PARALLEL_TRANSFERS + 1, MAX_PARALLEL_TRANSFERS),
+        ("4", 4),
+        (None, DEFAULT_PARALLEL_TRANSFERS),
+        ("lots", DEFAULT_PARALLEL_TRANSFERS),
+        ([], DEFAULT_PARALLEL_TRANSFERS),
+    ])
+    def test_unusable_values_are_coerced_never_raised(self, raw, expected):
+        """A bad number here must not stop the source downloading."""
+        assert clamp_parallel_transfers(raw) == expected
+
+    def test_a_hand_edited_config_cannot_spawn_unbounded_associations(self):
+        node = PacsNode.from_dict({"parallel_transfers": 10_000})
+        assert node.parallel_transfers == MAX_PARALLEL_TRANSFERS

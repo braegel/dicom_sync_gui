@@ -11,7 +11,9 @@ from PySide6.QtWidgets import QMessageBox
 from gui.settings_dialog import (
     AE_TITLE_MAX_LEN, SettingsDialog, PacsNodeEditor, is_valid_host,
 )
-from core.config import AppConfig, PacsNode, TRANSFER_SYNTAXES_NAMES
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, AppConfig, PacsNode,
+    TRANSFER_SYNTAXES_NAMES)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -753,3 +755,37 @@ class TestLocalPortConflicts:
         with patch("gui.settings_dialog.QMessageBox.question") as q:
             assert dlg._confirm_wildcard_port_conflict() is True
         q.assert_not_called()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PacsNodeEditor — settings it does not show must survive a save
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestEditorCarriesOverParallelTransfers:
+    """``parallel_transfers`` is set on the dashboard, not in this
+    editor.  Because ``get_node`` builds a whole new PacsNode, anything
+    the form has no widget for has to be carried over from *base* — or
+    editing an unrelated connection field silently resets the source to
+    the default worker count."""
+
+    @pytest.fixture(autouse=True)
+    def _create(self, qapp):
+        self.editor = PacsNodeEditor()
+
+    def test_editing_a_node_keeps_its_worker_count(self):
+        base = PacsNode(name="ct", parallel_transfers=6)
+        self.editor.set_node(base)
+        self.editor.ae_title_edit.setText("CHANGED")
+
+        assert self.editor.get_node(base).parallel_transfers == 6
+
+    def test_one_worker_is_carried_over_too(self):
+        """1 is a deliberate choice, not an unset value."""
+        base = PacsNode(name="ct", parallel_transfers=1)
+        self.editor.set_node(base)
+
+        assert self.editor.get_node(base).parallel_transfers == 1
+
+    def test_a_brand_new_node_gets_the_default(self):
+        assert (self.editor.get_node().parallel_transfers
+                == DEFAULT_PARALLEL_TRANSFERS)

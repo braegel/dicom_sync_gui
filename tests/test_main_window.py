@@ -395,9 +395,29 @@ class TestMainWindowService:
 
         MockEngine.assert_called_once_with(
             self.config, "ct", transfer_log=self.win._transfer_log)
+        # parallel_transfers is absent from these params (a dict built
+        # before the setting existed), so None goes through and the
+        # engine falls back to the node's own value.
         mock_engine.start.assert_called_once_with(
             hours=6, max_images=500, sync_interval=120,
-            selection_mode=False)
+            selection_mode=False, parallel_transfers=None)
+
+    @patch.object(MainWindow, '_ensure_storage_scp_for',
+                  lambda self, rk: self._start_engine(rk, self._pending_start_params.pop(rk, {})))
+    @patch("gui.main_window.TransferEngine")
+    def test_start_passes_parallel_transfers_through(self, MockEngine):
+        """The dashboard's per-source worker count reaches the engine."""
+        mock_engine = MagicMock()
+        mock_engine.signals = MagicMock()
+        MockEngine.return_value = mock_engine
+
+        self.win._on_start_service(
+            "ct", {"hours": 6, "max_images": 500, "sync_interval": 120,
+                   "parallel_transfers": 5})
+
+        mock_engine.start.assert_called_once_with(
+            hours=6, max_images=500, sync_interval=120,
+            selection_mode=False, parallel_transfers=5)
 
     @patch.object(MainWindow, '_ensure_storage_scp_for')
     @patch("gui.main_window.TransferEngine")

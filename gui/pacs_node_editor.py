@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QSpinBox, QWidget,
 )
 
-from core.config import PacsNode, TRANSFER_SYNTAXES_NAMES
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, PacsNode, TRANSFER_SYNTAXES_NAMES)
 from gui.styles import COLOR_LINK, COLOR_SEPARATOR
 
 
@@ -276,6 +277,11 @@ class PacsNodeEditor(QWidget):
             notification_sound_path=self.notification_sound_edit.text().strip(),
             notification_sound_enabled=(base.notification_sound_enabled
                                         if base is not None else True),
+            # Set on the dashboard, not here — carry it over so saving a
+            # connection edit doesn't reset the source to the default.
+            parallel_transfers=(base.parallel_transfers
+                                if base is not None
+                                else DEFAULT_PARALLEL_TRANSFERS),
             # ``None`` lets PacsNode seed the bundled defaults (new
             # node); an existing list is deep-copied by PacsNode.
             priority_series_terms=(base.priority_series_terms

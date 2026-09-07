@@ -2,6 +2,29 @@
 
 All notable changes to DICOM Sync GUI are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Parallel series transfers, configurable per source.** The engine
+  transferred one series at a time, which left most of the link idle:
+  measured on a live link, a single C-MOVE moved 22.9 Mbit/s of payload
+  while the same line carried 69 Mbit/s over one TCP stream at the same
+  round-trip time (35 ms), with the receive queues never backing up, no
+  retransmits, and the local side at 75 % idle CPU — the transfer was
+  waiting on the wire, not on this machine. **Parallel downloads** in
+  the Download Service box now sets how many series a source moves at
+  once; the default is 3, the range 1–8, and 1 restores the strictly
+  sequential behaviour. Each concurrent series is one more association
+  the source PACS has to serve, so the ceiling is deliberate.
+
+  Queue order is unchanged — jobs are still submitted in priority order,
+  so the fast lane starts first; they merely no longer finish strictly
+  one after another. The per-study counters, the completion check, the
+  unknown-institution notice and the connection-lost latch are now taken
+  under locks, so a study whose series land together still emits one
+  completion, and one outage still raises one popup rather than one per
+  series in flight.
+
 ## [1.6.0] — 2026-09-02
 
 Download throughput. Diagnosed from a live 13-day transfer log (85 354

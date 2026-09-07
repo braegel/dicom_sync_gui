@@ -9,7 +9,8 @@ from unittest.mock import MagicMock, patch, PropertyMock
 
 import pytest
 
-from core.config import AppConfig, PacsNode
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, AppConfig, PacsNode)
 from core.transfer_engine import (
     SeriesJob, TransferStats, TransferEngine, TransferSignals,
     SeriesCompletionRecord, MAX_INCOMPLETE_QUERY_CYCLES,
@@ -1751,7 +1752,13 @@ class TestRetryBlacklist:
         still emit study_completed(fully_complete=True). The
         blacklisted series is excluded from 'total remote series' —
         otherwise the live completions window would silently drop
-        every study that ever contained a tiny-and-stuck series."""
+        every study that ever contained a tiny-and-stuck series.
+
+        Pinned to one worker: this asserts on a directly-connected
+        signal, which only stays synchronous while the emit happens on
+        the calling thread.  Parallel delivery is covered by
+        TestParallelTransfers."""
+        self.engine._parallel_transfers = 1
         study = self._make_study_ds("1.2.3")
         bad = self._make_series_ds("1.2.3.bad", num_instances=3)
         good = self._make_series_ds("1.2.3.good", num_instances=300)
@@ -2100,6 +2107,12 @@ class TestConnectionLost:
         assert len(self.lost) == 2
 
     def test_transfer_queue_aborts_remaining_on_connection_loss(self):
+        """Sequential path: exactly one series is attempted.
+
+        Pinned to one worker so the "only the FIRST series pays the
+        connect timeout" guarantee is stated precisely; the parallel
+        equivalent (at most one wave) is asserted separately below."""
+        self.engine._parallel_transfers = 1
         ops = MagicMock()
         ops.c_move_series.side_effect = PacsConnectionError("down")
         jobs = [self._job("S1.1"), self._job("S1.2"), self._job("S1.3")]
@@ -2114,6 +2127,44 @@ class TestConnectionLost:
         assert jobs[1].status == "queued"
         assert jobs[2].status == "queued"
         assert self.lost == [("ct", "down")]
+
+    def test_parallel_transfer_queue_stops_after_the_first_wave(self):
+        """Parallel path: the outage costs at most one wave of workers.
+
+        Whichever series were already in flight fail, but nothing that
+        was still queued behind them is started — otherwise a dead PACS
+        would burn a connect timeout for the whole queue, which is the
+        very thing the abort exists to prevent."""
+        self.engine._parallel_transfers = 2
+        ops = MagicMock()
+        ops.c_move_series.side_effect = PacsConnectionError("down")
+        jobs = [self._job(f"S1.{i}") for i in range(1, 9)]
+
+        moved = self.engine._transfer_queue(jobs, ops)
+
+        assert moved == 0
+        assert ops.c_move_series.call_count <= 2, (
+            "the abort must stop the queue after the in-flight wave")
+        assert sum(j.status == "error" for j in jobs) <= 2
+        # Everything not attempted is left for the next cycle.
+        assert sum(j.status == "queued" for j in jobs) >= len(jobs) - 2
+
+    def test_connection_lost_fires_once_across_parallel_workers(self, qapp):
+        """One outage, one popup — even when several workers hit it.
+
+        The latch is tested and set under a lock; without it each
+        in-flight series raises its own connection_lost."""
+        self.engine._parallel_transfers = 4
+        ops = MagicMock()
+        ops.c_move_series.side_effect = PacsConnectionError("down")
+        jobs = [self._job(f"S1.{i}") for i in range(1, 5)]
+
+        self.engine._transfer_queue(jobs, ops)
+        # Emits from worker threads are queued; drain them.
+        qapp.processEvents()
+
+        assert len(self.lost) == 1, (
+            f"expected exactly one connection_lost, got {self.lost}")
 
 
 class TestStudyWallClock:
@@ -3001,3 +3052,203 @@ class TestServiceLoopCancelWait:
                 patch("core.transfer_engine.time.sleep") as sleep:
             engine._service_loop(hours=1, max_images=0, sync_interval=30)
         sleep.assert_not_called()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TransferEngine — parallel transfers
+#
+# One C-MOVE at a time leaves most of the link idle (measured: 23 Mbit/s
+# of payload on a line carrying 69 Mbit/s over a single TCP stream at the
+# same latency, with the receive queues never backing up).  These tests
+# pin the behaviour that recovers it: the queue really is worked
+# concurrently, the worker count is per source and configurable, and the
+# bookkeeping the workers share stays correct under concurrency.
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestParallelTransfers:
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, populated_config, qapp):
+        self.config = populated_config
+        self.config.prior_studies_count = 0
+        self.engine = TransferEngine(
+            self.config, "ct", transfer_log=MagicMock())
+
+    def _job(self, series_uid, study_uid="S1", images=10):
+        return SeriesJob(
+            study_uid=study_uid, series_uid=series_uid, patient_id="P1",
+            patient_name="X", remote_count=images)
+
+    @staticmethod
+    def _concurrency_tracking_ops(hold_s=0.05):
+        """A DicomOperations mock whose C-MOVE records how many calls
+        were in flight at once."""
+        state = {"now": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def c_move(*_a, **_kw):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(hold_s)
+            with lock:
+                state["now"] -= 1
+            return True, 10
+
+        ops = MagicMock()
+        ops.c_move_series.side_effect = c_move
+        return ops, state
+
+    def test_the_queue_is_worked_concurrently(self):
+        """Three workers must have three series in flight at once."""
+        self.engine._parallel_transfers = 3
+        ops, state = self._concurrency_tracking_ops()
+        jobs = [self._job(f"S1.{i}") for i in range(6)]
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert state["peak"] == 3, (
+            f"expected 3 concurrent transfers, peaked at {state['peak']}")
+        assert all(j.status == "done" for j in jobs)
+
+    def test_one_worker_never_overlaps(self):
+        """parallel_transfers=1 keeps the strictly sequential path."""
+        self.engine._parallel_transfers = 1
+        ops, state = self._concurrency_tracking_ops(hold_s=0.01)
+        jobs = [self._job(f"S1.{i}") for i in range(4)]
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert state["peak"] == 1, (
+            "one worker must never run two C-MOVEs at once")
+
+    def test_workers_never_exceed_the_queue_length(self):
+        """A 2-job queue with 5 workers uses 2, not 5 — no idle threads
+        and no pool larger than the work."""
+        self.engine._parallel_transfers = 5
+        ops, state = self._concurrency_tracking_ops()
+        jobs = [self._job(f"S1.{i}") for i in range(2)]
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert state["peak"] <= 2
+
+    def test_every_series_is_transferred_exactly_once(self):
+        """Concurrency must not drop or duplicate work."""
+        self.engine._parallel_transfers = 4
+        seen = []
+        lock = threading.Lock()
+
+        def c_move(_study, series_uid, **_kw):
+            with lock:
+                seen.append(series_uid)
+            return True, 10
+
+        ops = MagicMock()
+        ops.c_move_series.side_effect = c_move
+        jobs = [self._job(f"S1.{i}") for i in range(25)]
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert sorted(seen) == sorted(j.series_uid for j in jobs)
+
+    def test_total_images_is_summed_across_workers(self):
+        self.engine._parallel_transfers = 3
+        ops = MagicMock()
+        ops.c_move_series.return_value = (True, 10)
+        jobs = [self._job(f"S1.{i}", images=10) for i in range(6)]
+
+        assert self.engine._transfer_queue(jobs, ops) == 60
+
+    def test_stats_survive_concurrent_completion(self):
+        """TransferStats is fed from every worker; nothing may be lost."""
+        self.engine._parallel_transfers = 4
+        ops = MagicMock()
+        ops.c_move_series.return_value = (True, 10)
+        jobs = [self._job(f"S1.{i}", images=10) for i in range(20)]
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert self.engine.stats.completed_count == 20
+        assert self.engine.stats.total_images == 200
+
+    def test_study_completes_once_when_its_series_finish_together(self, qapp):
+        """Several series of one study landing at the same moment must
+        still produce a single study_completed emit — the completion
+        check is read-modify-write and runs on the workers."""
+        self.engine._parallel_transfers = 4
+        completions = []
+        self.engine.signals.study_completed.connect(
+            lambda uid, inst, full, images: completions.append(uid))
+
+        ops = MagicMock()
+        ops.c_move_series.return_value = (True, 10)
+        jobs = [self._job(f"S1.{i}", study_uid="S1") for i in range(4)]
+        # _check_study_complete reads the engine queue, not the local list.
+        self.engine._queue = jobs
+
+        self.engine._transfer_queue(jobs, ops)
+        qapp.processEvents()
+
+        assert completions.count("S1") == 1, (
+            f"expected one study_completed for S1, got {completions}")
+
+    def test_a_skipped_job_does_not_stop_the_others(self):
+        """A mid-queue filter rejection must not cost the rest of the
+        queue its transfer."""
+        self.engine._parallel_transfers = 3
+        ops = MagicMock()
+        ops.c_move_series.return_value = (True, 10)
+        jobs = [self._job(f"S1.{i}") for i in range(4)]
+
+        def only_the_odd_ones(job):
+            return job.series_uid != "S1.1"
+
+        with patch.object(self.engine, "_job_still_passes_filter",
+                          side_effect=only_the_odd_ones):
+            self.engine._transfer_queue(jobs, ops)
+
+        assert jobs[1].status == "skipped"
+        assert [j.status for j in jobs if j is not jobs[1]] == ["done"] * 3
+
+    def test_cancel_stops_the_remaining_workers(self):
+        self.engine._parallel_transfers = 2
+        self.engine._cancel.set()
+        ops = MagicMock()
+        jobs = [self._job(f"S1.{i}") for i in range(5)]
+
+        assert self.engine._transfer_queue(jobs, ops) == 0
+        ops.c_move_series.assert_not_called()
+
+    # ── the worker count itself ──────────────────────────────────────
+
+    def test_start_takes_the_worker_count_from_the_node(self):
+        self.config.remote_nodes["ct"].parallel_transfers = 6
+        with patch.object(self.engine, "_service_loop"):
+            self.engine.start(hours=1, max_images=0, sync_interval=30)
+        assert self.engine._parallel_transfers == 6
+        self.engine.stop()
+
+    def test_an_explicit_worker_count_beats_the_node(self):
+        self.config.remote_nodes["ct"].parallel_transfers = 6
+        with patch.object(self.engine, "_service_loop"):
+            self.engine.start(hours=1, max_images=0, sync_interval=30,
+                              parallel_transfers=2)
+        assert self.engine._parallel_transfers == 2
+        self.engine.stop()
+
+    def test_an_out_of_range_worker_count_is_clamped(self):
+        """A hand-edited config must not spawn 500 associations."""
+        with patch.object(self.engine, "_service_loop"):
+            self.engine.start(hours=1, max_images=0, sync_interval=30,
+                              parallel_transfers=500)
+        assert self.engine._parallel_transfers == MAX_PARALLEL_TRANSFERS
+        self.engine.stop()
+
+    def test_a_removed_source_falls_back_to_the_default(self):
+        """start() must not blow up when the node is already gone."""
+        del self.config.remote_nodes["ct"]
+        with patch.object(self.engine, "_service_loop"):
+            self.engine.start(hours=1, max_images=0, sync_interval=30)
+        assert self.engine._parallel_transfers == DEFAULT_PARALLEL_TRANSFERS
+        self.engine.stop()

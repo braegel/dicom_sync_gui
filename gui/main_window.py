@@ -502,6 +502,9 @@ class MainWindow(QMainWindow):
             max_images=params["max_images"],
             sync_interval=params["sync_interval"],
             selection_mode=params.get("selection_mode", False),
+            # Absent only from a params dict built before this setting
+            # existed; None lets the engine fall back to the node.
+            parallel_transfers=params.get("parallel_transfers"),
         )
 
     def _on_stop_service(self, remote_key: str) -> None:

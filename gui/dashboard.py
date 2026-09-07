@@ -21,6 +21,9 @@ from PySide6.QtWidgets import (
     QMessageBox, QApplication,
 )
 
+from core.config import (
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS,
+    clamp_parallel_transfers)
 from core.i18n import tr
 from core.transfer_engine import TERMINAL_STATUSES, TransferStats
 from gui.notification_sound import _generate_default_sound
@@ -52,7 +55,7 @@ logger = logging.getLogger("dicom_sync")
 @dataclass
 class ServiceParams:
     """Per-source download-service parameters captured at Start / Restart
-    click time.  Kept as a dataclass so the four fields can be passed
+    click time.  Kept as a dataclass so the fields can be passed
     around as a single typed bundle (in particular the Restart-pending
     snapshot in ``SourceDashboard``); converted to a plain dict at the
     Qt-signal boundary because ``start_requested`` is defined as
@@ -66,6 +69,9 @@ class ServiceParams:
     max_images: int
     sync_interval: int
     selection_mode: bool
+    # Series downloaded concurrently from this source.  Defaulted so
+    # every existing construction site (and test) stays valid.
+    parallel_transfers: int = DEFAULT_PARALLEL_TRANSFERS
 
     def __post_init__(self) -> None:
         if self.hours <= 0:
@@ -79,6 +85,11 @@ class ServiceParams:
             raise ValueError(
                 f"ServiceParams.sync_interval must be >= 10s, "
                 f"got {self.sync_interval!r}")
+        if not 1 <= self.parallel_transfers <= MAX_PARALLEL_TRANSFERS:
+            raise ValueError(
+                f"ServiceParams.parallel_transfers must be between 1 "
+                f"and {MAX_PARALLEL_TRANSFERS}, "
+                f"got {self.parallel_transfers!r}")
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -394,6 +405,22 @@ class SourceDashboard(QWidget):
             "Seconds to wait between query cycles when no images are found")
         self.interval_spin.valueChanged.connect(self._on_settings_changed)
         form.addRow("Query interval:", self.interval_spin)
+
+        self.parallel_spin = QSpinBox()
+        self.parallel_spin.setRange(1, MAX_PARALLEL_TRANSFERS)
+        self.parallel_spin.setValue(
+            node.parallel_transfers if node else DEFAULT_PARALLEL_TRANSFERS)
+        self.parallel_spin.setSuffix(" series")
+        self.parallel_spin.setToolTip(
+            "How many series to download at the same time from this "
+            "source.\n"
+            "One at a time leaves most of the link idle; more series in "
+            "flight\nuse the bandwidth you already have. Each one is an "
+            "extra\nassociation the source PACS has to serve, so raise "
+            "this only\nas far as that PACS stays comfortable. 1 = "
+            "strictly sequential.")
+        self.parallel_spin.valueChanged.connect(self._on_settings_changed)
+        form.addRow("Parallel downloads:", self.parallel_spin)
 
         self.manual_selection_check = QCheckBox("Manual series selection")
         self.manual_selection_check.setToolTip(
@@ -753,6 +780,7 @@ class SourceDashboard(QWidget):
             node.hours = self.hours_spin.value()
             node.max_images = self.max_images_spin.value()
             node.sync_interval = self.interval_spin.value()
+            node.parallel_transfers = self.parallel_spin.value()
             self.flush_pending_save()
         params = self._current_service_params().to_dict()
         # When the start comes from the slow-transfer watchdog's
@@ -864,6 +892,7 @@ class SourceDashboard(QWidget):
             self.max_images_spin.setValue(params.max_images)
             self.interval_spin.setValue(params.sync_interval)
             self.manual_selection_check.setChecked(params.selection_mode)
+            self.parallel_spin.setValue(params.parallel_transfers)
         self._on_start_clicked(
             auto_restart=pending.is_auto if pending else False)
 
@@ -873,6 +902,7 @@ class SourceDashboard(QWidget):
             max_images=self.max_images_spin.value(),
             sync_interval=self.interval_spin.value(),
             selection_mode=self.manual_selection_check.isChecked(),
+            parallel_transfers=self.parallel_spin.value(),
         )
 
     def show_awaiting_pacs(self, message: str) -> None:
@@ -1407,3 +1437,5 @@ class SourceDashboard(QWidget):
             self.hours_spin.setValue(node.hours)
             self.max_images_spin.setValue(node.max_images)
             self.interval_spin.setValue(node.sync_interval)
+            self.parallel_spin.setValue(
+                clamp_parallel_transfers(node.parallel_transfers))
