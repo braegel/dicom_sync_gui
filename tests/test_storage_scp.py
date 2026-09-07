@@ -223,6 +223,25 @@ class TestStorageSCPStartFailure:
         _args, kwargs = ae_instance.start_server.call_args
         assert kwargs["block"] is False
 
+    def test_start_raises_the_inbound_association_limit(self, qapp,
+                                                        tmp_path):
+        """pynetdicom rejects inbound associations beyond
+        ``maximum_associations`` (default 10).  With up to 8 C-MOVEs per
+        source in flight -- and two sources able to share one SCP --
+        the default would silently turn the extra transfers into failed
+        sub-operations."""
+        from core.storage_scp import MAX_INBOUND_ASSOCIATIONS
+        from core.config import MAX_PARALLEL_TRANSFERS
+        scp = StorageSCP("TEST_AE", 11112, str(tmp_path))
+
+        with patch("core.storage_scp.AE") as ae_cls:
+            ae_instance = MagicMock()
+            ae_cls.return_value = ae_instance
+            scp.start()
+
+        assert ae_instance.maximum_associations == MAX_INBOUND_ASSOCIATIONS
+        assert MAX_INBOUND_ASSOCIATIONS >= 2 * MAX_PARALLEL_TRANSFERS
+
     def test_failed_bind_shuts_the_ae_down(self, qapp, tmp_path):
         """A half-constructed AE must not be left behind — its threads
         would outlive the failed start."""

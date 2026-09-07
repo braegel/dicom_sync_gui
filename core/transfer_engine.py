@@ -956,6 +956,16 @@ class TransferEngine:
         Runs on a worker thread when transfers are parallel, so it must
         stay free of engine-wide mutable state -- the bookkeeping it
         triggers takes ``_record_lock`` further down.
+
+        The two terminal transitions made HERE ("skipped", and "error"
+        on a lost connection) are deliberately not followed by a
+        study-completion check, exactly as in the sequential loop this
+        replaces: a study whose last series is skipped gets its verdict
+        on the next cycle.  ``_check_study_complete`` may observe them
+        from another worker, which can only ever produce a verdict the
+        sequential order would also have reached with the same jobs in
+        a different order -- never a duplicate emit, because the emit
+        itself is serialized and de-duplicated under ``_record_lock``.
         """
         if self._cancel.is_set() or abort.is_set():
             return 0
@@ -969,7 +979,7 @@ class TransferEngine:
         # still go out under the old settings.
         if not self._job_still_passes_filter(job):
             job.status = "skipped"
-            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+            self._emit_queue_snapshot(jobs)
             return 0
         try:
             moved = self._transfer_series(job, dicom_ops)
@@ -977,12 +987,37 @@ class TransferEngine:
             job.status = "error"
             self.signals.series_error.emit(
                 job.series_uid, "PACS not reachable")
-            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+            self._emit_queue_snapshot(jobs)
             abort.set()
             self._handle_connection_lost(str(e))
             return 0
-        self.signals.queue_updated.emit([j.to_dict() for j in jobs])
+        self._emit_queue_snapshot(jobs)
         return moved
+
+    def _emit_queue_snapshot(self, jobs: List[SeriesJob]) -> None:
+        """Emit ``queue_updated`` with a snapshot of *jobs*.
+
+        Snapshot and emit happen together under ``_record_lock``.  A
+        queued cross-thread signal is delivered in the order the emits
+        were POSTED, not in the order the payloads were built, and with
+        parallel workers those two orders can differ:
+
+            worker A: builds its snapshot   (B still "transferring")
+            worker B: records B as done, builds a snapshot, emits
+            worker A: emits its OLDER snapshot
+
+        The GUI then applies A's payload last and shows B stuck at
+        "Transferring..." — and the Series n/N summary one short — until
+        the next cycle rewrites the table.  Holding the lock across
+        build-and-post makes the post order the build order, and since
+        every done/error transition also happens under this lock, the
+        last snapshot posted is the most complete one.
+
+        Under one worker the lock is uncontended and this is exactly the
+        inline emit it replaces.
+        """
+        with self._record_lock:
+            self.signals.queue_updated.emit([j.to_dict() for j in jobs])
 
     def _ensure_dicom_ops(self,
                           dicom_ops: Optional[DicomOperations]

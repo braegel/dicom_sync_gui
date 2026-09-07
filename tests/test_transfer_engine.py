@@ -3193,6 +3193,49 @@ class TestParallelTransfers:
         assert completions.count("S1") == 1, (
             f"expected one study_completed for S1, got {completions}")
 
+    def test_queue_snapshots_are_built_and_emitted_under_the_record_lock(
+            self):
+        """The GUI applies queue_updated payloads in the order they were
+        POSTED.  If a worker could build its snapshot, lose the CPU to a
+        sibling that records its own series and posts a newer snapshot,
+        and only then post, the GUI would end the cycle showing the
+        sibling still "Transferring..." -- the older payload lands last.
+
+        Holding ``_record_lock`` across build-and-post rules that out,
+        because the done/error transitions take the same lock: a
+        snapshot posted later was also built later, and saw everything
+        the earlier one saw.  Asserted deterministically by probing the
+        lock from a second thread at every emit -- it must be held every
+        time, whatever the scheduling."""
+        self.engine._parallel_transfers = 3
+        ops = MagicMock()
+        ops.c_move_series.return_value = (True, 10)
+        jobs = [self._job(f"S1.{i}") for i in range(6)]
+        lock_was_free = []
+
+        def probe_lock(_payload):
+            seen = []
+
+            def _try_from_another_thread():
+                got = self.engine._record_lock.acquire(blocking=False)
+                if got:
+                    self.engine._record_lock.release()
+                seen.append(got)
+
+            t = threading.Thread(target=_try_from_another_thread)
+            t.start()
+            t.join()
+            lock_was_free.append(seen[0])
+
+        self.engine.signals = MagicMock()
+        self.engine.signals.queue_updated.emit.side_effect = probe_lock
+
+        self.engine._transfer_queue(jobs, ops)
+
+        assert len(lock_was_free) == len(jobs)
+        assert not any(lock_was_free), (
+            "queue_updated was emitted without _record_lock held")
+
     def test_a_skipped_job_does_not_stop_the_others(self):
         """A mid-queue filter rejection must not cost the rest of the
         queue its transfer."""

@@ -29,11 +29,23 @@ conditions to hold before declaring a wedge:
 
 A transfer still reporting sub-operations is alive even if it overran
 the estimate, so (2) is what keeps a merely slow series running.
+
+Several series in flight
+------------------------
+The engine transfers up to eight series at once (``PacsNode.
+parallel_transfers``), so ``series_started`` for one series routinely
+arrives before ``series_completed`` for another.  ``ActiveTransfer``
+describes ONE series; ``ActiveTransfers`` keeps one of them per series
+in flight, keyed by series UID, and is what the dashboard owns.  A
+single slot could not do this: every start overwrote the previous
+series' deadline and progress, every completion disarmed the watchdog
+for the series still running, and progress ticks from any series
+counted against whichever one happened to hold the slot.
 """
 
 import time
-from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # The watchdog polls on this interval (ms); each tick re-checks the
 # active series against its deadline.
@@ -169,6 +181,106 @@ class ActiveTransfer:
         pending = max(job["remote_count"] - job["local_count"], 0)
         if job["series_uid"] == self.series_uid and self.images_done > 0:
             pending = max(pending - self.images_done, 0)
+        return pending
+
+
+@dataclass
+class ActiveTransfers:
+    """Every series currently in flight, keyed by series UID.
+
+    Same vocabulary as :class:`ActiveTransfer` (``begin`` / ``note_progress``
+    / ``clear`` / ``pending_for``), extended by the UID where the single
+    slot could leave it implicit: ``note_progress`` and ``finish`` name
+    the series they are about, because with several in flight a
+    progress tick or a completion for one series must not touch the
+    others.  ``wedged`` reports the worst wedged series, if any.
+    """
+
+    _by_uid: Dict[str, ActiveTransfer] = field(default_factory=dict)
+
+    @property
+    def is_active(self) -> bool:
+        """True while at least one series is in flight."""
+        return bool(self._by_uid)
+
+    def __len__(self) -> int:
+        return len(self._by_uid)
+
+    @property
+    def series_uids(self) -> List[str]:
+        """UIDs in flight, in the order they started."""
+        return list(self._by_uid)
+
+    def get(self, series_uid: Optional[str]) -> Optional[ActiveTransfer]:
+        """The tracked transfer for *series_uid*, or ``None``."""
+        if not series_uid:
+            return None
+        return self._by_uid.get(series_uid)
+
+    def begin(self, series_uid: Optional[str], deadline_s: float,
+              now: Optional[float] = None) -> None:
+        """Arm a freshly started series.
+
+        A series without a UID cannot be matched to its later progress
+        or completion, so it is not tracked -- the same outcome the
+        single slot had, where ``series_uid=None`` meant "inactive".
+        Re-starting a UID that is already in flight (a retry within one
+        cycle) re-arms it from scratch.
+        """
+        if not series_uid:
+            return
+        transfer = ActiveTransfer()
+        transfer.begin(series_uid, deadline_s, now)
+        self._by_uid[series_uid] = transfer
+
+    def note_progress(self, series_uid: Optional[str], completed: int,
+                      now: Optional[float] = None) -> None:
+        """Record a progress tick for *series_uid* only.  Ticks for a
+        series that is not tracked (already finished, or never started)
+        are ignored."""
+        transfer = self.get(series_uid)
+        if transfer is not None:
+            transfer.note_progress(completed, now)
+
+    def finish(self, series_uid: Optional[str]) -> None:
+        """Forget *series_uid*; the others stay armed."""
+        if series_uid:
+            self._by_uid.pop(series_uid, None)
+
+    def clear(self) -> None:
+        """Disarm completely -- nothing is in flight."""
+        self._by_uid.clear()
+
+    def wedged(self, now: Optional[float] = None
+               ) -> Optional[Tuple[str, float]]:
+        """``(series_uid, seconds_without_progress)`` for the transfer
+        that has been silent longest among those genuinely wedged (per
+        :meth:`ActiveTransfer.wedged_for`), else ``None``.
+
+        One wedged series is enough to call the service wedged: the
+        engine cannot abort a single association, so the restart that
+        follows is service-wide either way.
+        """
+        now = time.monotonic() if now is None else now
+        worst: Optional[Tuple[str, float]] = None
+        for uid, transfer in self._by_uid.items():
+            silent = transfer.wedged_for(now)
+            if silent is None:
+                continue
+            if worst is None or silent > worst[1]:
+                worst = (uid, silent)
+        return worst
+
+    def pending_for(self, job: dict,
+                    terminal_statuses: Sequence[str]) -> int:
+        """Pending images for one queue row, discounting what the
+        transfer of THAT series has already received."""
+        if job["status"] in terminal_statuses:
+            return 0
+        pending = max(job["remote_count"] - job["local_count"], 0)
+        transfer = self.get(job["series_uid"])
+        if transfer is not None and transfer.images_done > 0:
+            pending = max(pending - transfer.images_done, 0)
         return pending
 
 

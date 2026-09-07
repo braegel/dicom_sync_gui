@@ -52,6 +52,19 @@ _SAVE_AS_KWARGS = (
 # Nth, which is all the throttled progress-log handler needs anyway.
 _IMAGE_SIGNAL_EVERY = 25
 
+# How many inbound associations the SCP accepts at once; pynetdicom
+# rejects the ones beyond this (acse.py, on A-ASSOCIATE-RQ).  Its default
+# of 10 was ample while the engine moved one series at a time, but a
+# source now runs up to MAX_PARALLEL_TRANSFERS (8) C-MOVEs at once, and
+# two sources configured with the same local AE title and port share
+# ONE SCP -- 16 concurrent inbound associations from that alone, before
+# a PACS that opens more than one association per C-MOVE is counted.  A
+# rejected association surfaces as failed sub-operations on the source
+# side and a series retried next cycle, i.e. lost throughput with no
+# hint why.  The bound is generous rather than tuned: the engine is what
+# limits concurrency, this only must not undercut it.
+MAX_INBOUND_ASSOCIATIONS = 64
+
 # Transfer syntaxes this SCP will accept, in OUR order of preference --
 # and the order matters, because as the association ACCEPTOR we are the
 # side that picks.  pynetdicom walks this list and takes the first entry
@@ -222,6 +235,7 @@ class StorageSCP(QObject):
                 return
             self._running_flag = True
         ae = AE(ae_title=self.ae_title)
+        ae.maximum_associations = MAX_INBOUND_ASSOCIATIONS
         # Rebuild the default storage contexts with our own transfer
         # syntax preference list instead of pynetdicom's (which offers
         # only the uncompressed syntaxes) -- see

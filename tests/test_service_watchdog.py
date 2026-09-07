@@ -14,8 +14,8 @@ from gui.service_watchdog import (
     CANCEL_SOURCE_GONE, NOTHING_PENDING, RESUME,
     resolve_pending_restart,
     WATCHDOG_MAX_DEADLINE_S, WATCHDOG_MIN_DEADLINE_S,
-    WATCHDOG_NO_PROGRESS_S, ActiveTransfer, PendingRestart,
-    pending_images_of, series_deadline_s,
+    WATCHDOG_NO_PROGRESS_S, ActiveTransfer, ActiveTransfers,
+    PendingRestart, pending_images_of, series_deadline_s,
 )
 
 TERMINAL = ("done", "error", "skipped", "unavailable")
@@ -182,6 +182,184 @@ class TestPendingFor:
         a.begin("u1", 300.0, now=0.0)
         a.note_progress(999, now=1.0)
         assert a.pending_for(self._job("u1"), TERMINAL) == 0
+
+
+class TestActiveTransfers:
+    """The engine runs several series at once, so the dashboard tracks a
+    SET of transfers keyed by series UID.  These pin what the single
+    slot could not do: a start or a completion for one series leaves
+    the others alone, and progress is credited to the series it came
+    from."""
+
+    def _job(self, uid, status="transferring", remote=100, local=0):
+        return {"series_uid": uid, "status": status,
+                "remote_count": remote, "local_count": local}
+
+    def test_starts_empty(self):
+        a = ActiveTransfers()
+        assert not a.is_active
+        assert len(a) == 0
+        assert a.wedged(now=10 ** 9) is None
+
+    def test_begin_tracks_each_series_separately(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.begin("u2", 200.0, now=1050.0)
+        assert a.series_uids == ["u1", "u2"]
+        assert a.get("u1").deadline_ts == 1300.0
+        assert a.get("u2").deadline_ts == 1250.0
+
+    def test_a_second_start_does_not_disturb_the_first(self):
+        """series_started for B arriving mid-A must leave A's deadline
+        and progress exactly as they were."""
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.note_progress("u1", 40, now=1100.0)
+        a.begin("u2", 200.0, now=1150.0)
+        first = a.get("u1")
+        assert (first.images_done, first.last_progress_ts,
+                first.deadline_ts) == (40, 1100.0, 1300.0)
+
+    def test_finishing_one_keeps_the_others_armed(self):
+        """series_completed for B while A is still running must not
+        disarm A -- with a single slot every completion did."""
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.begin("u2", 300.0, now=1000.0)
+        a.finish("u2")
+        assert a.is_active
+        assert a.series_uids == ["u1"]
+        assert a.get("u1").is_armed
+
+    def test_finishing_the_last_one_disarms(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.finish("u1")
+        assert not a.is_active
+
+    def test_finishing_an_unknown_series_is_harmless(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.finish("never-started")
+        a.finish(None)
+        assert a.series_uids == ["u1"]
+
+    def test_progress_is_credited_to_its_own_series_only(self):
+        """One series' images must neither keep another's no-progress
+        clock alive nor shrink another's Pending cell."""
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.begin("u2", 300.0, now=1000.0)
+        a.note_progress("u2", 70, now=1200.0)
+        assert a.get("u1").images_done == 0
+        assert a.get("u1").last_progress_ts == 1000.0
+        assert a.get("u2").images_done == 70
+        assert a.get("u2").last_progress_ts == 1200.0
+
+    def test_progress_for_an_untracked_series_is_ignored(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.note_progress("u9", 50, now=1100.0)   # finished or never started
+        a.note_progress(None, 50, now=1100.0)
+        assert not a.is_active or a.get("u1").images_done == 0
+        assert a.series_uids == ["u1"]
+
+    def test_a_series_without_a_uid_is_not_tracked(self):
+        """Nothing could ever match its progress or completion, so it
+        would sit armed forever and fire the watchdog spuriously."""
+        a = ActiveTransfers()
+        a.begin(None, 300.0, now=1000.0)
+        a.begin("", 300.0, now=1000.0)
+        assert not a.is_active
+
+    def test_restarting_a_uid_rearms_it_from_scratch(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.note_progress("u1", 80, now=1100.0)
+        a.begin("u1", 300.0, now=2000.0)
+        assert a.get("u1").images_done == 0
+        assert a.get("u1").deadline_ts == 2300.0
+
+    def test_clear_forgets_everything(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=1000.0)
+        a.begin("u2", 300.0, now=1000.0)
+        a.clear()
+        assert not a.is_active and len(a) == 0
+
+    # -- the wedge rule across several series -------------------------
+
+    def test_not_wedged_while_every_series_progresses(self):
+        a = ActiveTransfers()
+        a.begin("u1", 100.0, now=1000.0)
+        a.begin("u2", 100.0, now=1000.0)
+        now = 1500.0
+        a.note_progress("u1", 10, now=now - 5)
+        a.note_progress("u2", 10, now=now - 5)
+        assert a.wedged(now=now) is None
+
+    def test_one_wedged_series_is_enough(self):
+        """A healthy sibling does not vouch for a wedged series."""
+        a = ActiveTransfers()
+        a.begin("u1", 100.0, now=1000.0)
+        a.begin("u2", 100.0, now=1000.0)
+        now = 1000.0 + 100.0 + WATCHDOG_NO_PROGRESS_S + 30
+        a.note_progress("u2", 10, now=now - 1)   # u2 alive, u1 silent
+        uid, silent = a.wedged(now=now)
+        assert uid == "u1"
+        assert silent == pytest.approx(100.0 + WATCHDOG_NO_PROGRESS_S + 30)
+
+    def test_the_longest_silent_series_is_reported(self):
+        a = ActiveTransfers()
+        a.begin("u1", 100.0, now=1000.0)
+        a.begin("u2", 100.0, now=1000.0)
+        now = 1000.0 + 100.0 + WATCHDOG_NO_PROGRESS_S + 60
+        a.note_progress("u1", 10, now=now - WATCHDOG_NO_PROGRESS_S - 10)
+        # u2 never progressed: silent since 1000.0, longer than u1.
+        assert a.wedged(now=now)[0] == "u2"
+
+    def test_within_the_deadline_is_not_wedged_even_if_silent(self):
+        a = ActiveTransfers()
+        a.begin("u1", 1000.0, now=1000.0)
+        assert a.wedged(now=1000.0 + WATCHDOG_NO_PROGRESS_S + 60) is None
+
+    # -- pending_for ---------------------------------------------------
+
+    def test_pending_discounts_only_the_matching_series(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=0.0)
+        a.begin("u2", 300.0, now=0.0)
+        a.note_progress("u1", 40, now=1.0)
+        a.note_progress("u2", 25, now=1.0)
+        assert a.pending_for(self._job("u1"), TERMINAL) == 60
+        assert a.pending_for(self._job("u2"), TERMINAL) == 75
+        assert a.pending_for(self._job("u3"), TERMINAL) == 100
+
+    def test_pending_terminal_rows_are_zero(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=0.0)
+        assert a.pending_for(self._job("u1", status="done"), TERMINAL) == 0
+
+    def test_pending_over_delivery_floors_at_zero(self):
+        a = ActiveTransfers()
+        a.begin("u1", 300.0, now=0.0)
+        a.note_progress("u1", 999, now=1.0)
+        assert a.pending_for(self._job("u1"), TERMINAL) == 0
+
+    def test_pending_matches_the_single_transfer_rule(self):
+        """For one series in flight the container must agree with the
+        ``ActiveTransfer`` rule it wraps."""
+        single = ActiveTransfer()
+        single.begin("u1", 300.0, now=0.0)
+        single.note_progress(30, now=1.0)
+        many = ActiveTransfers()
+        many.begin("u1", 300.0, now=0.0)
+        many.note_progress("u1", 30, now=1.0)
+        for job in (self._job("u1"), self._job("u2"),
+                    self._job("u1", status="done"),
+                    self._job("u1", remote=20, local=15)):
+            assert many.pending_for(job, TERMINAL) == single.pending_for(
+                job, TERMINAL)
 
 
 class TestPendingRestart:

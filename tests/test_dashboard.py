@@ -11,6 +11,7 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QGroupBox
 
+from gui import queue_table
 from gui.dashboard import ServiceParams, SourceDashboard, StatsLabel
 from core.transfer_engine import TransferStats, TransferEngine, SeriesJob
 from core.config import (
@@ -488,8 +489,8 @@ class TestLiveRefreshPerformance:
         self.dashboard.on_queue_updated(queue)
         pending_before = self.dashboard.series_table.item(0, 6)
         ete_before = self.dashboard.series_table.item(0, 9)
-        self.dashboard._active.series_uid = "u1"
-        self.dashboard._active.images_done = 50
+        self.dashboard._active.begin("u1", deadline_s=300)
+        self.dashboard._active.note_progress("u1", 50)
         self.dashboard._refresh_pending_and_ete()
         # Same item objects, just updated text — not reallocated.
         assert self.dashboard.series_table.item(0, 6) is pending_before
@@ -501,8 +502,8 @@ class TestLiveRefreshPerformance:
         queue = [self._make_job_dict(
             series_uid="u1", remote_count=200, local_count=0)]
         self.dashboard.on_queue_updated(queue)
-        self.dashboard._active.series_uid = "u1"
-        self.dashboard._active.images_done = 60
+        self.dashboard._active.begin("u1", deadline_s=300)
+        self.dashboard._active.note_progress("u1", 60)
         self.dashboard._refresh_pending_and_ete()
         assert self.dashboard.series_table.item(0, 6).text() == "140"
 
@@ -511,8 +512,8 @@ class TestLiveRefreshPerformance:
         queue = [self._make_job_dict(series_uid="u1")]
         self.dashboard.on_queue_updated(queue)
         self.dashboard.hide()
-        self.dashboard._active.series_uid = "u1"
-        self.dashboard._active.images_done = 99
+        self.dashboard._active.begin("u1", deadline_s=300)
+        self.dashboard._active.note_progress("u1", 99)
         # Should be a no-op: pending text stays at the queue-rendered value.
         before = self.dashboard.series_table.item(0, 6).text()
         self.dashboard._refresh_pending_and_ete()
@@ -548,10 +549,11 @@ class TestSeriesLevelWatchdog:
 
     def test_within_deadline_does_not_restart(self):
         import time as _t
-        self.dashboard._active.series_uid = "u1"
+        self.dashboard._active.begin("u1", deadline_s=300)
+        active = self.dashboard._active.get("u1")
         # Deadline is still in the future — large series, plenty of time.
-        self.dashboard._active.deadline_ts = _t.monotonic() + 300.0
-        self.dashboard._active.last_progress_ts = _t.monotonic() - 999.0
+        active.deadline_ts = _t.monotonic() + 300.0
+        active.last_progress_ts = _t.monotonic() - 999.0
         with patch.object(self.dashboard, "_on_restart_clicked") as restart, \
                 patch.object(self.dashboard, "_play_sound"):
             self.dashboard._on_slow_transfer_detected()
@@ -560,10 +562,11 @@ class TestSeriesLevelWatchdog:
     def test_overran_but_progressing_does_not_restart(self):
         import time as _t
         from gui.service_watchdog import WATCHDOG_NO_PROGRESS_S
-        self.dashboard._active.series_uid = "u1"
+        self.dashboard._active.begin("u1", deadline_s=300)
+        active = self.dashboard._active.get("u1")
         # Past the deadline, but progress arrived recently → still alive.
-        self.dashboard._active.deadline_ts = _t.monotonic() - 10.0
-        self.dashboard._active.last_progress_ts = (
+        active.deadline_ts = _t.monotonic() - 10.0
+        active.last_progress_ts = (
             _t.monotonic() - (WATCHDOG_NO_PROGRESS_S / 2))
         with patch.object(self.dashboard, "_on_restart_clicked") as restart, \
                 patch.object(self.dashboard, "_play_sound"):
@@ -573,10 +576,11 @@ class TestSeriesLevelWatchdog:
     def test_overran_and_no_progress_restarts(self):
         import time as _t
         from gui.service_watchdog import WATCHDOG_NO_PROGRESS_S
-        self.dashboard._active.series_uid = "u1"
+        self.dashboard._active.begin("u1", deadline_s=300)
+        active = self.dashboard._active.get("u1")
         # Past the deadline AND no progress for well over the threshold.
-        self.dashboard._active.deadline_ts = _t.monotonic() - 10.0
-        self.dashboard._active.last_progress_ts = (
+        active.deadline_ts = _t.monotonic() - 10.0
+        active.last_progress_ts = (
             _t.monotonic() - (WATCHDOG_NO_PROGRESS_S + 30))
         with patch.object(self.dashboard, "_on_restart_clicked") as restart, \
                 patch.object(self.dashboard, "_play_sound"), \
@@ -585,8 +589,7 @@ class TestSeriesLevelWatchdog:
         restart.assert_called_once()
 
     def test_no_active_series_does_not_restart(self):
-        self.dashboard._active.series_uid = None
-        self.dashboard._active.deadline_ts = 0.0
+        self.dashboard._active.clear()
         with patch.object(self.dashboard, "_on_restart_clicked") as restart:
             self.dashboard._on_slow_transfer_detected()
         restart.assert_not_called()
@@ -2057,19 +2060,19 @@ class TestDashboardPendingFor:
         THIS run reduce the displayed remainder before the queue signal
         catches up."""
         self.dashboard._active.begin("s1", deadline_s=300)
-        self.dashboard._active.note_progress(40)
+        self.dashboard._active.note_progress("s1", 40)
         assert self.dashboard._pending_for(self._job(uid="s1")) == 60
 
     def test_progress_only_discounts_the_series_in_flight(self):
         self.dashboard._active.begin("s1", deadline_s=300)
-        self.dashboard._active.note_progress(40)
+        self.dashboard._active.note_progress("s1", 40)
         assert self.dashboard._pending_for(self._job(uid="s2")) == 100
 
     def test_never_goes_negative(self):
         """An SCP that over-reports completed sub-operations must not
         produce a negative Pending cell."""
         self.dashboard._active.begin("s1", deadline_s=300)
-        self.dashboard._active.note_progress(500)
+        self.dashboard._active.note_progress("s1", 500)
         assert self.dashboard._pending_for(self._job(uid="s1")) == 0
 
     def test_local_count_above_remote_is_clamped(self):
@@ -2078,7 +2081,7 @@ class TestDashboardPendingFor:
 
     def test_disarming_stops_the_discount(self):
         self.dashboard._active.begin("s1", deadline_s=300)
-        self.dashboard._active.note_progress(40)
+        self.dashboard._active.note_progress("s1", 40)
         self.dashboard._disarm_active_transfer()
         assert self.dashboard._pending_for(self._job(uid="s1")) == 100
 
@@ -2087,13 +2090,192 @@ class TestDashboardPendingFor:
         this fails rather than the drift going unnoticed."""
         from core.transfer_engine import TERMINAL_STATUSES
         self.dashboard._active.begin("s1", deadline_s=300)
-        self.dashboard._active.note_progress(25)
+        self.dashboard._active.note_progress("s1", 25)
         for job in (self._job(uid="s1"),
                     self._job(uid="s2", remote=50, local=10),
                     self._job(uid="s1", status="done")):
             assert (self.dashboard._pending_for(job)
                     == self.dashboard._active.pending_for(
                         job, TERMINAL_STATUSES))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Several series in flight — the signal handlers under parallel transfers
+#
+# Emissions arrive from several worker threads, so series_started for one
+# series routinely lands before series_completed for another.  The
+# dashboard used to keep ONE active-transfer slot, which meant every
+# completion disarmed the stall watchdog for the series still running and
+# every progress tick was credited to whichever series held the slot.
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestSeveralSeriesInFlight:
+
+    @pytest.fixture(autouse=True)
+    def _create(self, populated_config, qapp):
+        self.dashboard = SourceDashboard(
+            config=populated_config, remote_key="ct")
+        self.dashboard._service_running = True
+
+    def _info(self, uid, remote=100):
+        return {"patient_name": "P", "series_description": "S",
+                "modality": "CT", "series_uid": uid,
+                "remote_count": remote, "local_count": 0}
+
+    def test_a_completion_elsewhere_keeps_the_running_series_armed(self):
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.on_series_completed("b", 100)
+        assert d._active.series_uids == ["a"]
+        assert d._active.get("a").is_armed
+        assert d._slow_transfer_timer.isActive()
+        assert d._live_refresh_timer.isActive()
+
+    def test_timers_stop_only_when_nothing_is_in_flight(self):
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.on_series_error("a", "Transfer failed")
+        assert d._slow_transfer_timer.isActive()
+        d.on_series_completed("b", 100)
+        assert not d._active.is_active
+        assert not d._slow_transfer_timer.isActive()
+        assert not d._live_refresh_timer.isActive()
+
+    def test_started_before_the_previous_completed_is_fine(self):
+        """The cross-thread ordering the single slot got wrong: B starts
+        while A runs, then A completes -- B must still be tracked."""
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_progress("a", 30, 100)
+        d.on_series_started(self._info("b"))
+        d.on_series_completed("a", 100)
+        assert d._active.series_uids == ["b"]
+        assert d._active.get("b").images_done == 0
+
+    def test_progress_is_credited_to_the_series_it_came_from(self):
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.on_series_progress("a", 40, 100)
+        assert d._pending_for({"series_uid": "a", "status": "transferring",
+                               "remote_count": 100, "local_count": 0}) == 60
+        assert d._pending_for({"series_uid": "b", "status": "transferring",
+                               "remote_count": 100, "local_count": 0}) == 100
+
+    def test_a_late_progress_tick_for_a_finished_series_is_ignored(self):
+        """Queued signals can deliver a progress tick after the
+        completion it preceded on the worker; it must not resurrect
+        the series or touch the survivors."""
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.on_series_completed("a", 100)
+        d.on_series_progress("a", 99, 100)
+        assert d._active.series_uids == ["b"]
+        assert d._active.get("b").images_done == 0
+
+    def test_watchdog_fires_for_a_wedged_series_despite_a_healthy_one(self):
+        import time as _t
+        from gui.service_watchdog import WATCHDOG_NO_PROGRESS_S
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        stuck = d._active.get("a")
+        stuck.deadline_ts = _t.monotonic() - 10.0
+        stuck.last_progress_ts = _t.monotonic() - (WATCHDOG_NO_PROGRESS_S + 30)
+        d.on_series_progress("b", 50, 100)   # b is alive right now
+        with patch.object(d, "_on_restart_clicked") as restart, \
+                patch.object(d, "_play_sound"), \
+                patch.object(d, "_show_slow_transfer_notice"):
+            d._on_slow_transfer_detected()
+        restart.assert_called_once()
+
+    def test_watchdog_stays_quiet_while_every_series_progresses(self):
+        import time as _t
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        for uid in ("a", "b"):
+            d._active.get(uid).deadline_ts = _t.monotonic() - 10.0
+        d.on_series_progress("a", 50, 100)
+        d.on_series_progress("b", 50, 100)
+        with patch.object(d, "_on_restart_clicked") as restart, \
+                patch.object(d, "_play_sound"):
+            d._on_slow_transfer_detected()
+        restart.assert_not_called()
+
+    def test_stopping_the_service_forgets_every_series(self):
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.set_service_running(False)
+        assert not d._active.is_active
+        assert not d._slow_transfer_timer.isActive()
+
+
+class TestQueueRateUnderParallelTransfers:
+    """The ETE column divides the cumulative pending count by a rate.
+    The stats measure ONE series at a time, but with N series in flight
+    the queue drains N times faster -- using the per-series rate
+    over-stated every ETE N-fold."""
+
+    @pytest.fixture(autouse=True)
+    def _create(self, populated_config, qapp):
+        self.dashboard = SourceDashboard(
+            config=populated_config, remote_key="ct")
+        stats = TransferStats()
+        stats.start_session()
+        # Two qualifying series at 600 img/min → 10 img/s per series.
+        stats.record_series("x", 100, 10.0)
+        stats.record_series("y", 100, 10.0)
+        self.dashboard.on_stats_updated(stats)
+
+    def _info(self, uid):
+        return {"patient_name": "P", "series_description": "S",
+                "modality": "CT", "series_uid": uid,
+                "remote_count": 100, "local_count": 0}
+
+    def test_idle_queue_rate_is_the_per_series_rate(self):
+        assert self.dashboard._get_queue_rate() == pytest.approx(
+            self.dashboard._get_rate())
+        assert self.dashboard._get_rate() == pytest.approx(10.0)
+
+    def test_queue_rate_scales_with_the_series_in_flight(self):
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        d.on_series_started(self._info("c"))
+        assert d._get_queue_rate() == pytest.approx(30.0)
+        d.on_series_completed("c", 100)
+        assert d._get_queue_rate() == pytest.approx(20.0)
+
+    def test_the_watchdog_deadline_keeps_the_per_series_rate(self):
+        """A single series still takes pending / per-series-rate; the
+        aggregate would shrink its deadline and flag healthy series."""
+        from gui.service_watchdog import series_deadline_s
+        d = self.dashboard
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        info = self._info("c")
+        assert d._series_deadline_s(info) == series_deadline_s(100, 10.0)
+
+    def test_the_ete_cell_uses_the_queue_rate(self):
+        d = self.dashboard
+        d.show()
+        d.on_series_started(self._info("a"))
+        d.on_series_started(self._info("b"))
+        queue = [{"patient_name": "P", "study_description": "St",
+                  "series_description": "S", "modality": "CT",
+                  "remote_count": 1200, "local_count": 0,
+                  "status": "transferring", "series_uid": "a",
+                  "study_uid": "s", "images_per_minute": 0.0,
+                  "institution_name": "H", "series_date": "",
+                  "series_time": ""}]
+        d.on_queue_updated(queue)
+        # 1200 pending at 2 × 10 img/s = 60 s, not 120 s.
+        assert d.series_table.item(0, 9).text() == queue_table.format_ete(60)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

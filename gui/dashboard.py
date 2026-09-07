@@ -31,7 +31,7 @@ from gui import queue_table
 from gui.queue_table import QueueTableView
 from gui.service_watchdog import (
     WATCHDOG_POLL_MS,
-    ActiveTransfer, PendingRestart, pending_images_of,
+    ActiveTransfers, PendingRestart, pending_images_of,
     resolve_pending_restart, series_deadline_s,
     CANCEL_SOURCE_GONE, RESUME,
 )
@@ -242,11 +242,12 @@ class SourceDashboard(QWidget):
         # its auto-close timer).  Kept on the instance so repeated
         # timeouts refresh it instead of stacking dialogs.
         self._slow_transfer_notice: Optional[QMessageBox] = None
-        # The transfer currently in flight: which series, how many
-        # images have landed, when progress last arrived, and the
-        # watchdog deadline.  One object rather than four attributes so
-        # no disarm path can reset three of them and forget the fourth.
-        self._active = ActiveTransfer()
+        # The transfers currently in flight, one entry per series: how
+        # many images have landed, when progress last arrived, and the
+        # watchdog deadline.  The engine runs several series at once, so
+        # this is a set keyed by series UID, not a single slot -- see
+        # gui.service_watchdog for what a single slot got wrong.
+        self._active = ActiveTransfers()
         # True while the engine has reported a PACS connection outage
         # (connection_lost) and not yet recovered (connection_restored).
         # The slow-transfer watchdog skips the auto-restart in this state
@@ -962,21 +963,39 @@ class SourceDashboard(QWidget):
     # ── ETE calculation ───────────────────────────────────────────────────
 
     def _get_rate(self) -> float:
-        """Current transfer rate in images per second. 0 if unknown."""
+        """Rate of ONE series transfer in images per second, 0 if
+        unknown.  This is what the stall watchdog sizes a single
+        series' deadline with; the queue-wide ETE uses
+        :meth:`_get_queue_rate`."""
         if not self._current_stats or self._current_stats.total_images == 0:
             return 0.0
         ipm = self._current_stats.overall_images_per_minute()
         return ipm / 60.0 if ipm > 0 else 0.0
 
+    def _get_queue_rate(self) -> float:
+        """Rate at which the QUEUE drains, in images per second.
+
+        The stats measure each series on its own, but the engine runs
+        several at once, so the queue empties that many times faster
+        than any one of them fills.  Dividing the cumulative pending
+        count by the per-series rate over-stated every ETE by the
+        number of transfers in flight.  The in-flight count is used
+        rather than the configured worker count because it is what is
+        actually happening: a queue down to its last series drains at
+        one series' rate however many workers were configured.
+        """
+        return self._get_rate() * max(1, len(self._active))
+
     def _pending_for(self, job: dict) -> int:
         """Pending images for one job, discounting images the active
         transfer has already received this run so the count drops live.
 
-        The rule itself belongs to ``ActiveTransfer`` — it is the object
-        that knows which series is in flight and how much of it has
-        landed.  This wrapper exists only because the queue view takes a
-        one-argument ``pending_for`` callable; same delegation pattern
-        as the ``_format_ete`` / ``_status_text`` staticmethods above.
+        The rule itself belongs to ``ActiveTransfers`` — it is the
+        object that knows which series are in flight and how much of
+        each has landed.  This wrapper exists only because the queue
+        view takes a one-argument ``pending_for`` callable; same
+        delegation pattern as the ``_format_ete`` / ``_status_text``
+        staticmethods above.
         """
         return self._active.pending_for(job, _TERMINAL_STATUSES)
 
@@ -1003,7 +1022,8 @@ class SourceDashboard(QWidget):
         self._last_queue = queue
         # Hide selection UI — engine is now downloading or idle.
         self._apply_selection_ui_visible(False)
-        self._queue_view.render(queue, self._get_rate(), self._pending_for)
+        self._queue_view.render(
+            queue, self._get_queue_rate(), self._pending_for)
         self._update_series_summary(queue)
 
     def on_queue_ready_for_selection(self, queue: list[dict]) -> None:
@@ -1059,29 +1079,40 @@ class SourceDashboard(QWidget):
         images have arrived so the Pending / ETE columns count down
         live.  The series-level watchdog deadline set at series start is
         left intact; genuine progress simply proves the series is not
-        wedged.  Only acts while a transfer is actually active."""
-        if not self._active.is_active or self._restart_pending:
+        wedged.  Credited to *series_uid* only: with several series in
+        flight, one series' images must not keep another's no-progress
+        clock alive or shrink its Pending cell."""
+        if self._restart_pending:
             return
-        self._active.note_progress(completed)
+        self._active.note_progress(series_uid, completed)
 
     def _disarm_active_transfer(self) -> None:
         """Tear down all per-transfer activity: stop the stall watchdog,
-        forget the active series, and halt the per-second Pending / ETE
-        countdown.  Shared by on_series_completed / on_series_error (a
-        series finished) and by the stopped path of set_service_running /
-        reset (no transfer can be in flight).  Each call is a no-op when
-        the timers are already stopped, so it is safe at every site."""
+        forget every active series, and halt the per-second Pending /
+        ETE countdown.  For the stopped path of set_service_running /
+        reset, where no transfer can be in flight.  Each call is a
+        no-op when the timers are already stopped, so it is safe at
+        every site."""
         self._slow_transfer_timer.stop()
         self._active.clear()
         self._live_refresh_timer.stop()
 
+    def _finish_active_transfer(self, series_uid: str) -> None:
+        """One series finished: forget it, and stop the watchdog and the
+        live countdown only once NOTHING is in flight any more.  Other
+        series still transferring keep their own deadlines and progress
+        clocks -- a completion elsewhere is no evidence about them."""
+        self._active.finish(series_uid)
+        if not self._active.is_active:
+            self._disarm_active_transfer()
+
     def on_series_completed(self, series_uid: str, images: int) -> None:
-        """Called when a series finishes successfully \u2014 disarms the watchdog."""
-        self._disarm_active_transfer()
+        """Called when a series finishes successfully."""
+        self._finish_active_transfer(series_uid)
 
     def on_series_error(self, series_uid: str, error_msg: str) -> None:
-        """Called when a series transfer fails \u2014 disarms the watchdog."""
-        self._disarm_active_transfer()
+        """Called when a series transfer fails."""
+        self._finish_active_transfer(series_uid)
 
     def on_connection_lost(self, remote_key: str, detail: str) -> None:
         """PACS became unreachable \u2014 suppress the slow-transfer watchdog restart.
@@ -1098,7 +1129,8 @@ class SourceDashboard(QWidget):
         GENUINELY wedged.
 
         The two-condition wedge rule lives in
-        ``ActiveTransfer.wedged_for`` — see gui.service_watchdog for why
+        ``ActiveTransfer.wedged_for``, applied to every series in flight
+        by ``ActiveTransfers.wedged`` — see gui.service_watchdog for why
         a single "no progress for N seconds" test is not enough.  This
         method owns only the parts that need the widget: the outage
         suppression, the sound, the notice and the restart.
@@ -1107,10 +1139,10 @@ class SourceDashboard(QWidget):
         there, so a restart would only get in the way."""
         if self._pacs_connection_lost:
             return
-        no_progress_s = self._active.wedged_for()
-        if no_progress_s is None:
+        wedged = self._active.wedged()
+        if wedged is None:
             return
-        uid = self._active.series_uid or "?"
+        uid, no_progress_s = wedged
         logger.warning(
             f"[{self.remote_key}] Stalled transfer detected \u2014 series "
             f"{uid} overran its expected duration with no progress for "
@@ -1227,7 +1259,7 @@ class SourceDashboard(QWidget):
     def _update_ete_column(self) -> None:
         """Re-derive the ETE column after a stats update changed the rate."""
         self._queue_view.update_ete_column(
-            self._last_queue, self._get_rate(), self._pending_for)
+            self._last_queue, self._get_queue_rate(), self._pending_for)
 
     def _refresh_pending_and_ete(self) -> None:
         """Per-second tick driven by ``_live_refresh_timer`` while a
@@ -1237,7 +1269,7 @@ class SourceDashboard(QWidget):
         if not self._last_queue or not self.isVisible():
             return
         self._queue_view.refresh_pending_and_ete(
-            self._last_queue, self._get_rate(), self._pending_for)
+            self._last_queue, self._get_queue_rate(), self._pending_for)
 
     # ── Study rate ────────────────────────────────────────────────────────
 

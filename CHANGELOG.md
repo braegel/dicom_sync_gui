@@ -25,6 +25,38 @@ All notable changes to DICOM Sync GUI are documented in this file.
   completion, and one outage still raises one popup rather than one per
   series in flight.
 
+### Fixed
+- **The stall watchdog was blind while several series were in flight.**
+  The dashboard tracked exactly one active transfer: every
+  `series_started` overwrote the previous series' deadline and progress
+  clock, every `series_completed` — for *any* series — disarmed the
+  watchdog and the live Pending/ETE countdown for the ones still
+  running, and a progress tick from one series was credited to whichever
+  series held the slot, keeping a wedged transfer's no-progress clock
+  alive and shrinking the wrong Pending cell. With three transfers a
+  wedged series was therefore never detected. The dashboard now keeps
+  one entry per series in flight; a completion forgets only its own
+  series, progress is credited by UID, and the watchdog fires when any
+  one series is genuinely wedged.
+- **ETE over-stated by the number of transfers in flight.** The column
+  divided the cumulative pending count by the per-series rate the stats
+  measure, but with N series in flight the queue drains N times faster.
+  The queue ETE now uses the per-series rate times the number of series
+  actually in flight; the watchdog's per-series deadline keeps the
+  per-series rate.
+- **A cycle could end with a series shown as "Transferring…".** Queued
+  cross-thread signals are delivered in the order they were posted, and
+  two workers could build their `queue_updated` snapshots in one order
+  and post them in the other, so the older snapshot landed last. The
+  snapshot is now built and posted under the same lock that guards the
+  done/error transitions, which makes the last snapshot posted the most
+  complete one.
+- **The built-in Storage SCP accepts more concurrent inbound
+  associations.** pynetdicom rejects associations beyond its default of
+  10; with up to 8 C-MOVEs per source, and two sources able to share one
+  SCP, that limit could silently turn transfers into failed
+  sub-operations. Raised to 64.
+
 ## [1.6.0] — 2026-09-02
 
 Download throughput. Diagnosed from a live 13-day transfer log (85 354
