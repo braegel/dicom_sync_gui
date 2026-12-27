@@ -51,6 +51,8 @@ class FilterGroupsDialog(QDialog):
         self._assignments: Dict[str, str] = dict(
             config.institution_assignments)
         self._group_names: List[str] = list(config.filter_group_names)
+        # Follows renames, so a renamed group stays active on Save.
+        self._active_groups: List[str] = list(config.active_filter_groups)
 
         self.setWindowTitle("Manage Filter Groups")
         self.setMinimumSize(900, 620)
@@ -286,6 +288,8 @@ class FilterGroupsDialog(QDialog):
                 self._assignments[inst] = new_name
 
         self._group_names[row] = new_name
+        self._active_groups = [
+            new_name if g == old_name else g for g in self._active_groups]
         self._refresh_group_list()
         self._refresh_institution_tree()
 
@@ -595,5 +599,7 @@ class FilterGroupsDialog(QDialog):
 
         self.config.filter_group_names = list(self._group_names)
         self.config.institution_assignments = cleaned
+        self.config.active_filter_groups = [
+            g for g in self._active_groups if g in self._group_names]
         self.config.save()
         self.accept()

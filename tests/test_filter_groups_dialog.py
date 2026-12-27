@@ -371,3 +371,19 @@ class TestFilterGroupsQuery:
             call.args[0]["port"] for call in MockOps.call_args_list
         )
         assert local_ports_used == [11112, 11113]
+
+
+class TestRenameKeepsGroupActive:
+
+    def test_renamed_active_group_stays_active_after_save(
+            self, populated_config, qapp):
+        """Losing the only active group would silently disable filtering."""
+        dialog = FilterGroupsDialog(populated_config)
+        dialog.group_list.setCurrentRow(0)
+        with patch("gui.filter_groups_dialog.QInputDialog.getText",
+                   return_value=("Renamed", True)):
+            dialog._rename_group()
+        assert populated_config.active_filter_groups == ["Group A"]
+        with patch.object(populated_config, "save"):
+            dialog._save()
+        assert populated_config.active_filter_groups == ["Renamed"]

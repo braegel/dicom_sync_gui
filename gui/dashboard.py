@@ -192,6 +192,7 @@ class SourceDashboard(QWidget):
     # Signals to main window
     start_requested = Signal(str, dict)   # remote_key, {hours, max_images, sync_interval, selection_mode}
     stop_requested = Signal(str)          # remote_key
+    filter_changed = Signal()             # shared institution filter edited here
     selection_confirmed = Signal(str, list)  # remote_key, [series_uid, ...]
 
     def __init__(self, config: Any, remote_key: str,
@@ -683,6 +684,7 @@ class SourceDashboard(QWidget):
             self.filter_enable_check.isChecked())
         self._save_config_debounced()
         self._update_filter_button_text()
+        self.filter_changed.emit()
 
     def _on_filter_toggled(self, enabled: bool) -> None:
         """Master switch for filtering."""
@@ -694,6 +696,7 @@ class SourceDashboard(QWidget):
         self._update_filter_button_text()
         self._rebuild_study_rate_labels()
         self._on_settings_changed()
+        self.filter_changed.emit()
 
     def _on_small_series_toggled(self, checked: bool) -> None:
         if self._initializing:
@@ -702,6 +705,7 @@ class SourceDashboard(QWidget):
         self._save_config_debounced()
         self._update_filter_enabled_state()
         self._on_settings_changed()
+        self.filter_changed.emit()
 
     def _on_small_series_max_changed(self, value: int) -> None:
         if self._initializing:
@@ -709,6 +713,35 @@ class SourceDashboard(QWidget):
         self.config.filter_small_series_max = value
         self._save_config_debounced()
         self._on_settings_changed()
+        self.filter_changed.emit()
+
+    def sync_filter_from_config(self) -> None:
+        """Reload the filter controls after another dashboard changed them.
+
+        The filter is one global setting shown on every source tab.  A
+        tab left stale would write its outdated selection back over the
+        current one the next time any of its controls is used.
+        """
+        for widget, setter, value in (
+                (self.filter_enable_check,
+                 self.filter_enable_check.setChecked,
+                 self.config.filter_groups_enabled),
+                (self.small_series_check,
+                 self.small_series_check.setChecked,
+                 self.config.filter_allow_small_series),
+                (self.small_series_spin,
+                 self.small_series_spin.setValue,
+                 self.config.filter_small_series_max)):
+            # Blocked: this mirrors the config, it must not write it.
+            widget.blockSignals(True)
+            try:
+                setter(value)
+            finally:
+                widget.blockSignals(False)
+        self._populate_filter_menu()
+        self._update_filter_enabled_state()
+        self._update_filter_button_text()
+        self._rebuild_study_rate_labels()
 
     def _update_filter_enabled_state(self) -> None:
         enabled = self.filter_enable_check.isChecked()

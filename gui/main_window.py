@@ -269,6 +269,7 @@ class MainWindow(QMainWindow):
                 config=self.config, remote_key=key)
             dashboard.start_requested.connect(self._on_start_service)
             dashboard.stop_requested.connect(self._on_stop_service)
+            dashboard.filter_changed.connect(self._on_filter_changed)
             self.dashboards[key] = dashboard
             tab_label = f"{node.name} ({key})"
             self.tab_widget.addTab(dashboard, tab_label)
@@ -304,6 +305,13 @@ class MainWindow(QMainWindow):
             for dashboard in self.dashboards.values():
                 dashboard.refresh_filter_groups()
             self._log("Filter groups updated.")
+
+    def _on_filter_changed(self) -> None:
+        """Mirror a filter change on one source tab to all the others."""
+        origin = self.sender()
+        for dashboard in self.dashboards.values():
+            if dashboard is not origin:
+                dashboard.sync_filter_from_config()
 
     def _open_priority_series(self) -> None:
         dlg = PrioritySeriesDialog(self.config, self)

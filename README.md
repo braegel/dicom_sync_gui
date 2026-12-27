@@ -264,6 +264,10 @@ On the dashboard, enable filtering and select which groups to include. Studies
 from unknown institutions are always downloaded; a popup with sound alerts you
 so you can assign them.
 
+Series from the institutions in `always_load_institutions` (config file,
+default `["GLEAMER"]`) are downloaded whatever groups are active; the rest of
+the study still follows the clinic's group.
+
 ---
 
 ## Notification sounds

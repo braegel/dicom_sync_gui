@@ -25,7 +25,28 @@ All notable changes to DICOM Sync GUI are documented in this file.
   completion, and one outage still raises one popup rather than one per
   series in flight.
 
+- **Series from GLEAMER are always downloaded**, whatever filter groups
+  are active. They no longer decide which group a study belongs to: the
+  clinic's own series do. The list is `always_load_institutions` in the
+  config file.
+
 ### Fixed
+- **Institution group filtering let studies through that it should have
+  blocked.** Five separate gaps:
+  - Priors were resolved for every patient in the time window, including
+    those whose current study the filter had rejected. A patient now needs
+    at least one admitted current study.
+  - Prior jobs carried no institution name, so the pre-transfer recheck
+    always passed them after a mid-cycle filter change, and their Group
+    column stayed empty.
+  - The institution fallback read only the first series. A nameless series
+    listed first (typically an SR) made the whole study pass; the first
+    series that has a name is used now.
+  - With several sources, each tab kept its own copy of the shared filter
+    selection, and a stale tab overwrote the current one. Tabs now follow
+    each other.
+  - Renaming an active group deactivated it; if it was the only one,
+    filtering silently stopped.
 - **The stall watchdog was blind while several series were in flight.**
   The dashboard tracked exactly one active transfer: every
   `series_started` overwrote the previous series' deadline and progress

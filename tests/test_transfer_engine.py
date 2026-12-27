@@ -1454,6 +1454,91 @@ class TestPriorsInstitutionFilter:
 
         assert len(jobs) == 1
 
+    def _query(self, window, history, series):
+        """Run a query cycle.  *series* maps study UID → series list."""
+        from datetime import datetime
+        ops = MagicMock()
+        ops.c_find_studies.side_effect = (
+            lambda study_date=None, patient_id=None:
+            history if patient_id else window)
+        ops.c_find_series_checked.side_effect = (
+            lambda uid: (True, series[uid]))
+        ops.c_find_local_series_checked.return_value = (True, [])
+        return self.engine._query_source(
+            "20260401-20260401", datetime(2026, 4, 1), 0, set(), ops)
+
+    def test_no_priors_for_patient_whose_current_study_is_filtered(self):
+        cur = self._make_study_ds("CUR", institution_name="Clinic Beta")
+        for prior_inst in ("Hospital Alpha", ""):
+            prior = self._make_study_ds("OLD", study_date="20250101",
+                                        institution_name=prior_inst)
+            assert self._query([cur], [cur, prior], {
+                "CUR": [self._make_series_ds("C1")],
+                "OLD": [self._make_series_ds("O1")]}) == []
+
+    def test_one_admitted_study_is_enough_for_priors(self):
+        """...and the filtered study in the window must not come back
+        in as a prior."""
+        blocked = self._make_study_ds("B", institution_name="Clinic Beta")
+        ok = self._make_study_ds("OK", institution_name="Hospital Alpha")
+        prior = self._make_study_ds("OLD", study_date="20250101",
+                                    institution_name="Hospital Alpha")
+        jobs = self._query([blocked, ok], [blocked, ok, prior], {
+            "B": [self._make_series_ds("B1")],
+            "OK": [self._make_series_ds("K1")],
+            "OLD": [self._make_series_ds("O1")]})
+        assert {j.study_uid for j in jobs} == {"OK", "OLD"}
+
+    def test_prior_is_rechecked_against_changed_filter(self):
+        cur = self._make_study_ds("CUR", institution_name="Hospital Alpha")
+        prior = self._make_study_ds("OLD", study_date="20250101",
+                                    institution_name="Hospital Alpha")
+        jobs = self._query([cur], [cur, prior], {
+            "CUR": [self._make_series_ds("C1")],
+            "OLD": [self._make_series_ds("O1", num_instances=3)]})
+        old = next(j for j in jobs if j.is_prior)
+        assert old.institution_name == "Hospital Alpha"
+        self.config.active_filter_groups = ["Group B"]
+        assert self.engine._job_still_passes_filter(old) is False
+        # Priors are never admitted via the small-series exception.
+        self.config.filter_allow_small_series = True
+        assert self.engine._job_still_passes_filter(old) is False
+
+    def test_institution_found_beyond_first_series(self):
+        """A nameless SR listed first must not bypass the filter."""
+        cur = self._make_study_ds("CUR")
+        assert self._query([cur], [cur], {"CUR": [
+            self._make_series_ds("SR", ""),
+            self._make_series_ds("CT", "Clinic Beta")]}) == []
+
+    def test_gleamer_series_always_load_but_do_not_admit_the_study(self):
+        """Listed first and in a filtered study: only the AI series
+        loads, and it survives the pre-transfer recheck."""
+        cur = self._make_study_ds("CUR")
+        jobs = self._query([cur], [cur], {"CUR": [
+            self._make_series_ds("AI", "Gleamer"),
+            self._make_series_ds("CR", "Clinic Beta")]})
+        assert [j.series_uid for j in jobs] == ["AI"]
+        assert jobs[0].institution_name == "Clinic Beta"
+        assert self.engine._job_still_passes_filter(jobs[0]) is True
+
+    def test_gleamer_only_study_loads_even_if_its_group_is_inactive(self):
+        self.config.institution_assignments["GLEAMER"] = "Group B"
+        cur = self._make_study_ds("CUR")
+        jobs = self._query([cur], [cur], {"CUR": [
+            self._make_series_ds("AI", "GLEAMER")]})
+        assert [j.series_uid for j in jobs] == ["AI"]
+        assert self.engine._job_still_passes_filter(jobs[0]) is True
+
+    def test_gleamer_series_of_a_filtered_prior_loads(self):
+        cur = self._make_study_ds("CUR", institution_name="Hospital Alpha")
+        prior = self._make_study_ds("OLD", study_date="20250101")
+        jobs = self._query([cur], [cur, prior], {
+            "CUR": [self._make_series_ds("C1")],
+            "OLD": [self._make_series_ds("CR", "Clinic Beta"),
+                    self._make_series_ds("AI", "GLEAMER")]})
+        assert {j.series_uid for j in jobs} == {"C1", "AI"}
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TransferEngine — retry blacklist after 2 failed attempts

@@ -1324,3 +1324,31 @@ class TestMainWindowRebuildTabs:
         with patch.object(type(old[0]), "deleteLater") as delete_later:
             self.win._rebuild_tabs()
         assert delete_later.call_count == len(old)
+
+
+class TestFilterSharedAcrossDashboards:
+
+    def test_change_on_one_tab_is_not_undone_by_another(
+            self, populated_config, qapp):
+        """The filter is global; a stale tab used to write its old
+        selection back over the change made on the other tab."""
+        win = MainWindow(populated_config)
+        ct, mri = win.dashboards["ct"], win.dashboards["mri"]
+
+        def action(dash, name):
+            return next(a for a in dash.filter_menu.actions()
+                        if a.text() == name)
+
+        action(ct, "Group A").setChecked(False)
+        action(ct, "Group B").setChecked(True)
+        action(mri, "Group C").setChecked(True)
+        assert populated_config.active_filter_groups == [
+            "Group B", "Group C"]
+        assert action(ct, "Group C").isChecked()
+
+        ct.small_series_check.setChecked(True)
+        ct.small_series_spin.setValue(7)
+        ct.filter_enable_check.setChecked(False)
+        assert not mri.filter_enable_check.isChecked()
+        assert mri.small_series_check.isChecked()
+        assert mri.small_series_spin.value() == 7

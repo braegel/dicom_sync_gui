@@ -71,6 +71,9 @@ class SeriesJob:
     # always transferred AFTER all current studies — even when one of
     # their series matches a configured priority term.
     is_prior: bool = False
+    # Series from an ``always_load_institutions`` source: exempt from the
+    # institution filter, whatever ``institution_name`` (the study's) says.
+    always_load: bool = False
 
     @property
     def to_transfer(self) -> int:
@@ -435,6 +438,10 @@ class TransferEngine:
         # point-in-time views that may already be stale.
         self._queue_lock = threading.Lock()
         self._notified_institutions: Set[str] = set()
+        # Studies the institution filter rejected in the current query
+        # cycle.  Priors are only resolved for patients with at least one
+        # study NOT in here.
+        self._filtered_out_studies: Set[str] = set()
         # Guards the check-then-add on _notified_institutions.  The
         # filter re-check runs on the transfer workers, so without it
         # two series from the same unknown institution can both find
@@ -1049,6 +1056,7 @@ class TransferEngine:
         # whose series query failed last cycle must get a fresh verdict
         # from this cycle's query.
         self._incomplete_series_queries.clear()
+        self._filtered_out_studies.clear()
         self._log(f"Querying {self.remote_key}...")
         studies_raw = dicom_ops.c_find_studies(study_date=date_range)
 
@@ -1205,8 +1213,6 @@ class TransferEngine:
         study_date = getattr(study_ds, 'StudyDate', '')
         study_time = getattr(study_ds, 'StudyTime', '')[:6] if getattr(study_ds, 'StudyTime', '') else ''
         accession = getattr(study_ds, 'AccessionNumber', '') or ''
-        institution = str(
-            getattr(study_ds, 'InstitutionName', '')).strip()
 
         # Checked variant: a series query that broke off mid-stream
         # returns a SHORT list, and building the queue from it would let
@@ -1216,19 +1222,19 @@ class TransferEngine:
         complete, series_list = dicom_ops.c_find_series_checked(study_uid)
         self._note_series_query_result(study_uid, complete)
 
-        # InstitutionName fallback: read from first series
-        if not institution and series_list:
-            institution = str(
-                getattr(series_list[0], 'InstitutionName', '')).strip()
+        institution = self._resolve_institution(study_ds, series_list)
 
         # Patch study_metadata with resolved institution (series fallback)
         if study_metadata is not None and study_uid in study_metadata:
             study_metadata[study_uid]["institution_name"] = institution
 
         institution_ok = self._passes_institution_filter(institution)
+        if not institution_ok:
+            self._filtered_out_studies.add(study_uid)
         allow_small = (not institution_ok
                        and self.config.filter_allow_small_series)
-        if not institution_ok and not allow_small:
+        if (not institution_ok and not allow_small
+                and not self._has_always_loaded(series_list)):
             return []
 
         local_series = self._fetch_local_series_counts(
@@ -1244,8 +1250,12 @@ class TransferEngine:
             # Institution filtered out, but the small-series exception
             # lets the little ones through — cap them at the configured
             # size so the exception cannot pull in a whole study.
-            max_remote_count=(self.config.filter_small_series_max
-                              if allow_small else None),
+            # Without the exception the cap is 0: only always-loaded
+            # series, which ignore it, get through.
+            max_remote_count=(
+                None if institution_ok
+                else self.config.filter_small_series_max if allow_small
+                else 0),
             patient_name=patient_name,
             patient_id=patient_id,
             study_uid=study_uid,
@@ -1270,7 +1280,8 @@ class TransferEngine:
         come in as *job_fields* and go straight to ``_make_series_job``.
 
         *max_remote_count*, when given, additionally drops series larger
-        than that; only the small-series institution exception uses it.
+        than that, except always-loaded ones; it is how a study the
+        institution filter rejected gets only its exempt series queued.
 
         Mutates *seen_series*: it is the cycle-wide de-duplication set,
         so a series claimed here must not be claimed again by a later
@@ -1301,16 +1312,19 @@ class TransferEngine:
             if self._should_skip_series(
                     remote_count, local_count, max_images):
                 continue
-            if (max_remote_count is not None
+            always_load = self._is_always_loaded(ser)
+            if (max_remote_count is not None and not always_load
                     and remote_count > max_remote_count):
                 continue
             seen_series.add(series_uid)
-            jobs.append(self._make_series_job(
+            job = self._make_series_job(
                 ser,
                 remote_count=remote_count,
                 local_count=local_count,
                 **job_fields,
-            ))
+            )
+            job.always_load = always_load
+            jobs.append(job)
         return jobs
 
     def _within_local_import_grace(self, series_uid: str) -> bool:
@@ -1734,13 +1748,23 @@ class TransferEngine:
                         current_studies: List[Dataset],
                         seen_series: Set[str],
                         max_images: int) -> List[SeriesJob]:
-        """Find prior studies for the patients in current_studies."""
+        """Find prior studies for the patients in current_studies.
+
+        Patients whose current studies were ALL rejected by the
+        institution filter get no priors: a prior from an active group
+        (or without an InstitutionName) would otherwise be downloaded
+        for a patient whose own study is filtered out.  The small-series
+        exception does not count as admission here.
+        """
         prior_jobs: List[SeriesJob] = []
         patients_done: Set[str] = set()
 
         for study_ds in current_studies:
             pid = getattr(study_ds, 'PatientID', '')
             if not pid or pid in patients_done:
+                continue
+            if (getattr(study_ds, 'StudyInstanceUID', '')
+                    in self._filtered_out_studies):
                 continue
             patients_done.add(pid)
             prior_jobs.extend(self._resolve_priors_for_patient(
@@ -1755,8 +1779,13 @@ class TransferEngine:
         """Resolve the prior-study series jobs for a single patient."""
         prior_studies = self._find_prior_candidates(
             dicom_ops, pid, current_studies)
-        prior_studies = self._top_n_priors(
-            prior_studies, current_studies, pid)
+        # Candidates exclude every study in the window, but only admitted
+        # studies decide which modalities are worth comparing against.
+        admitted = [
+            s for s in current_studies
+            if getattr(s, 'StudyInstanceUID', '')
+            not in self._filtered_out_studies]
+        prior_studies = self._top_n_priors(prior_studies, admitted, pid)
 
         jobs: List[SeriesJob] = []
         for ps in prior_studies:
@@ -1823,17 +1852,15 @@ class TransferEngine:
         ps_time_raw = getattr(ps, 'StudyTime', '')
         ps_time = ps_time_raw[:6] if ps_time_raw else ''
 
-        institution = str(getattr(ps, 'InstitutionName', '')).strip()
         # See _build_study_jobs: priors reach _check_study_complete the
         # same way current studies do, so a truncated series list must
         # suppress their completion verdict too.
         complete, series_list = dicom_ops.c_find_series_checked(ps_uid)
         if not complete:
             self._note_series_query_result(ps_uid, False)
-        if not institution and series_list:
-            institution = str(
-                getattr(series_list[0], 'InstitutionName', '')).strip()
-        if not self._passes_institution_filter(institution):
+        institution = self._resolve_institution(ps, series_list)
+        institution_ok = self._passes_institution_filter(institution)
+        if not institution_ok and not self._has_always_loaded(series_list):
             return []
         local_series = self._fetch_local_series_counts(dicom_ops, ps_uid)
         if local_series is None:
@@ -1844,16 +1871,50 @@ class TransferEngine:
             seen_series=seen_series,
             local_series=local_series,
             max_images=max_images,
+            max_remote_count=None if institution_ok else 0,
             patient_name=ps_name,
             patient_id=pid,
             study_uid=ps_uid,
             study_description=f"[Prior] {ps_desc}",
             study_date=ps_date,
             study_time=ps_time,
+            # Without it the pre-transfer recheck sees an empty name,
+            # which always passes the filter.
+            institution_name=institution,
             is_prior=True,
         )
 
     # ── Institution filter logic ──────────────────────────────────────────
+
+    def _is_always_loaded_name(self, name: str) -> bool:
+        return name.casefold() in {
+            n.casefold() for n in self.config.always_load_institutions}
+
+    def _is_always_loaded(self, ds: Dataset) -> bool:
+        """Whether *ds* comes from an ``always_load_institutions`` source."""
+        return self._is_always_loaded_name(
+            str(getattr(ds, 'InstitutionName', '') or '').strip())
+
+    def _has_always_loaded(self, series_list: List[Dataset]) -> bool:
+        return any(self._is_always_loaded(s) for s in series_list)
+
+    def _resolve_institution(self, study_ds: Dataset,
+                             series_list: List[Dataset]) -> str:
+        """InstitutionName of a study, falling back to its series.
+
+        Most PACS omit it at STUDY level.  The first series that carries
+        a name wins: derived series (SR, secondary captures) often have
+        none and may be listed first, and an empty name always passes
+        the filter.  An always-loaded name (AI vendor) is only used when
+        there is no other: it says nothing about which clinic it is.
+        """
+        fallback = ""
+        for ds in (study_ds, *series_list):
+            name = str(getattr(ds, 'InstitutionName', '') or '').strip()
+            if name and not self._is_always_loaded_name(name):
+                return name
+            fallback = fallback or name
+        return fallback
 
     def _passes_institution_filter(self, institution_name: str) -> bool:
         """Whether a study from *institution_name* should be downloaded.
@@ -1863,6 +1924,8 @@ class TransferEngine:
         that needs the engine: reporting a not-yet-seen unknown
         institution to the GUI exactly once per service run.
         """
+        if self._is_always_loaded_name(institution_name):
+            return True
         verdict = institution_filter.evaluate(
             institution_name,
             filtering_enabled=self.config.filter_groups_enabled,
@@ -1887,13 +1950,15 @@ class TransferEngine:
         settings must not keep being sent just because they already
         made it into ``self._queue`` — so every job is re-checked here
         right before its transfer starts.  Mirrors the exact verdict
-        ``_build_study_jobs`` used to admit it, including the
-        small-series exception, so a job legitimately let in via that
-        exception isn't wrongly evicted by this recheck.
+        that admitted it: ``_build_study_jobs`` honours the small-series
+        exception, so a job let in that way isn't wrongly evicted here;
+        ``_build_prior_jobs_for_study`` does not, so neither do priors.
         """
-        if self._passes_institution_filter(job.institution_name):
+        if (job.always_load
+                or self._passes_institution_filter(job.institution_name)):
             return True
-        return (self.config.filter_allow_small_series
+        return (not job.is_prior
+                and self.config.filter_allow_small_series
                 and job.remote_count <= self.config.filter_small_series_max)
 
     # ── Reusable helpers ──────────────────────────────────────────────

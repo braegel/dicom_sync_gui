@@ -477,6 +477,10 @@ class AppConfig:
         self.institution_assignments: Dict[str, str] = {}  # inst -> group
         self.active_filter_groups: List[str] = []  # selected in dashboard
         self.filter_groups_enabled: bool = False  # master switch
+        # Series from these institutions are downloaded whatever groups
+        # are active, and never decide which group their study is in.
+        # GLEAMER is an AI vendor adding result series to clinics' studies.
+        self.always_load_institutions: List[str] = ["GLEAMER"]
         # Download small series even outside an active group, capped at
         # filter_small_series_max images.
         self.filter_allow_small_series: bool = False
@@ -586,6 +590,8 @@ class AppConfig:
             "institution_assignments", {})
         self.active_filter_groups = data.get(
             "active_filter_groups", [])
+        self.always_load_institutions = data.get(
+            "always_load_institutions", ["GLEAMER"])
         self.filter_groups_enabled = data.get(
             "filter_groups_enabled", False)
         self.filter_allow_small_series = data.get(
@@ -642,6 +648,7 @@ class AppConfig:
             "institution_assignments": self.institution_assignments,
             "active_filter_groups": self.active_filter_groups,
             "filter_groups_enabled": self.filter_groups_enabled,
+            "always_load_institutions": self.always_load_institutions,
             "filter_allow_small_series": self.filter_allow_small_series,
             "filter_small_series_max": self.filter_small_series_max,
             "high_load_alert_enabled": self.high_load_alert_enabled,

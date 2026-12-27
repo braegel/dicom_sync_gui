@@ -926,3 +926,13 @@ class TestParallelTransfersSetting:
     def test_a_hand_edited_config_cannot_spawn_unbounded_associations(self):
         node = PacsNode.from_dict({"parallel_transfers": 10_000})
         assert node.parallel_transfers == MAX_PARALLEL_TRANSFERS
+
+
+def test_always_load_institutions_default_and_roundtrip(tmp_config_path):
+    config = AppConfig(config_path=tmp_config_path)
+    assert config.always_load_institutions == ["GLEAMER"]
+    config.always_load_institutions = ["Other AI"]
+    config.save()
+    reloaded = AppConfig(config_path=tmp_config_path)
+    reloaded.load()
+    assert reloaded.always_load_institutions == ["Other AI"]
